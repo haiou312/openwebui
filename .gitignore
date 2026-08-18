@@ -5,8 +5,10 @@
 cliproxyapi/config.yaml
 
 # 上游 OAuth 凭据与运行日志
-cliproxyapi/auths/
-cliproxyapi/logs/
+cliproxyapi/auths/*
+!cliproxyapi/auths/.gitkeep
+cliproxyapi/logs/*
+!cliproxyapi/logs/.gitkeep
 
 # LiteLLM 配置含 master_key,按需决定是否提交
 # litellm/config.yaml

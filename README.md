@@ -234,17 +234,19 @@ cp .env.example .env
 openssl rand -hex 32
 ```
 
-分别生成三个随机值，对应填入：
+`.env` 里 4 处 `<尖括号>` 必须替换，**全部在 `.env` 一个文件里**，其它配置文件不含密钥：
 
-| 密钥 | 位置 | 用途 |
+| 变量 | 生成方式 | 用途 |
 |---|---|---|
-| `WEBUI_SECRET_KEY` | `.env` | JWT 签名。**改动会导致所有人登出** |
-| `POSTGRES_PASSWORD` | `.env`（同时出现在 `DATABASE_URL` 里，两处要一致） | 数据库密码 |
-| `master_key` | `litellm/config.yaml` | LiteLLM 管理 UI 登录 + 入站请求鉴权 |
-| `OPENAI_API_KEY` | `.env` | 必须**等于**上面的 `master_key` |
-| `UPSTREAM_API_KEY` | `.env` | 你的上游 API 密钥（不是自己生成的） |
+| `WEBUI_SECRET_KEY` | `openssl rand -hex 32` | JWT 签名。**改动会导致所有人登出** |
+| `POSTGRES_PASSWORD` | `openssl rand -hex 32` | 数据库密码。**同时要同步到下方 `DATABASE_URL` 里** |
+| `LITELLM_MASTER_KEY` | `openssl rand -hex 24` | LiteLLM 管理 UI 登录 + 入站鉴权 |
+| `OPEN_TERMINAL_API_KEY` | `openssl rand -hex 24` | Open WebUI 访问 Open Terminal 的凭据 |
+| `UPSTREAM_API_KEY` | 你的上游供应商提供 | 不是自己生成的 |
 
-> `.env` 的 `OPENAI_API_KEY` 和 `config.yaml` 的 `master_key` **必须相同**——前者是 Open WebUI 用来访问 LiteLLM 的凭据，后者是 LiteLLM 校验入站请求的凭据。
+> `litellm/config.yaml` 里的 `master_key` 写的是 `os.environ/LITELLM_MASTER_KEY`——从 `.env` 注入，不必也不要在那里填明文。
+>
+> Open WebUI 访问 LiteLLM 用的凭据由 compose 自动设为 `LITELLM_MASTER_KEY`，**无需再单独维护一个必须相同的值**。
 
 ### 步骤 3：配置上游
 
@@ -265,11 +267,19 @@ UPSTREAM_API_BASE=http://host.docker.internal:8317/v1
 >
 > ⚠️ **平台差异**：macOS 的 Docker Desktop 会把 `127.0.0.1` 绑定的端口转发进虚拟机，所以上面这个地址能通。**Linux 上不行**——容器经网桥访问宿主机时，环回地址上的端口不可达。Linux 部署时上游填真实 URL（OpenRouter、OpenAI 等）即可，本就不该指向本机。
 
-本仓库的 `cliproxyapi/` 是一个上游部署示例，**有自己的 compose 文件、自己的网络、自己的生命周期**：
+本仓库的 `cliproxyapi/` 是一个上游部署示例，**有自己的 compose 文件、自己的网络、自己的生命周期**。它的配置同样从模板开始：
+
+```bash
+cd cliproxyapi && cp config.example.yaml config.yaml
+```
+
+编辑 `config.yaml` 填入 `api-keys`（自行生成，需与主栈 `.env` 的 `UPSTREAM_API_KEY` 一致）和 `secret-key`（管理面板密码，填明文即可，程序启动时会自动哈希），然后：
 
 ```bash
 cd cliproxyapi && docker compose up -d
 ```
+
+首次启动需完成 OAuth 授权：浏览器打开 `http://127.0.0.1:8317`，按提示操作，凭据会写入 `auths/`。
 
 它与主栈是两个互不感知的 compose 项目——主栈 `down` 不影响它，它重启也不影响主栈。想换成 OpenRouter 之类的托管服务，整个目录删掉、只改 `.env` 一行即可。
 
