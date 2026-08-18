@@ -1,0 +1,88 @@
+# =====================================================================
+# LiteLLM 代理配置
+#
+# 取代 NeMo Guardrails 的原因:NeMo 0.23.0 不支持流式与工具并存
+# (实测: 流式+工具 -> 422),而 Open WebUI 默认流式、Open Terminal
+# 又依赖工具调用,两者冲突。LiteLLM 本职是 LLM 网关,流式+工具是基本能力。
+# =====================================================================
+
+# 显式列出上游提供的模型。
+# 不用通配符 "*" —— 那样 /v1/models 会返回 LiteLLM 内置的 OpenAI 模型清单
+# 而不是上游实际可用的模型,Open WebUI 里会显示一堆用不了的名字。
+# 上游新增模型时,在这里补一条即可(格式完全一样)。
+model_list:
+  - model_name: gpt-5.5
+    litellm_params: &upstream
+      model: openai/gpt-5.5
+      # 上游地址与密钥从环境变量注入,不硬编码 ——
+      # 换供应商(OpenAI / Azure / vLLM / 自建代理)只需改 .env
+      api_base: os.environ/UPSTREAM_API_BASE
+      api_key: os.environ/UPSTREAM_API_KEY
+  - model_name: gpt-5.4
+    litellm_params:
+      <<: *upstream
+      model: openai/gpt-5.4
+  - model_name: gpt-5.4-mini
+    litellm_params:
+      <<: *upstream
+      model: openai/gpt-5.4-mini
+  - model_name: gpt-5.6-sol
+    litellm_params:
+      <<: *upstream
+      model: openai/gpt-5.6-sol
+  - model_name: gpt-5.6-terra
+    litellm_params:
+      <<: *upstream
+      model: openai/gpt-5.6-terra
+  - model_name: gpt-5.6-luna
+    litellm_params:
+      <<: *upstream
+      model: openai/gpt-5.6-luna
+  - model_name: gpt-5.3-codex-spark
+    litellm_params:
+      <<: *upstream
+      model: openai/gpt-5.3-codex-spark
+  - model_name: codex-auto-review
+    litellm_params:
+      <<: *upstream
+      model: openai/codex-auto-review
+
+guardrails:
+  - guardrail_name: "content-guard"
+    litellm_params:
+      # 模块路径相对 /app,见 compose 里把 content_guard.py 挂到 /app/ 下
+      guardrail: content_guard.ContentGuard
+      # pre_call: 发往上游【前】查用户输入,流式也生效,拦下来不消耗额度。
+      # 用字符串而非列表 —— 列表形式实测未能触发 hook。
+      mode: "pre_call"
+      default_on: true
+
+litellm_settings:
+  # 不丢弃上游不认识的参数,保证 tools / reasoning 等原样透传
+  drop_params: false
+  # 请求失败时不做静默降级,让错误暴露出来
+  num_retries: 0
+
+general_settings:
+  # 管理入口 http://127.0.0.1:4000/ui 的登录密钥。
+  # 从环境变量注入,不硬编码 —— 本文件会进版本库。
+  master_key: os.environ/LITELLM_MASTER_KEY
+  # 把每条请求的输入消息和回复记进 SpendLogs,
+  # UI 的 Logs 页面才能看到"用户说了什么"。
+  # 注意:这会把对话原文存进数据库(仅本机 litellm 库)。
+  store_prompts_in_spend_logs: true
+  # 从 Open WebUI 转发的头里解析用户身份。在鉴权阶段生效,
+  # 比在 guardrail hook 里改 data["user"] 早 —— 后者太晚,
+  # 日志用的是更早捕获的 body 快照,改了不生效。
+  #
+  # 双映射:同一个请求同时建立两种身份,能力不同。
+  #   customer      -> LiteLLM_EndUserTable,管花费统计、预算、封禁
+  #   internal_user -> LiteLLM_UserTable,  多管 TPM/RPM 限流、模型白名单、团队
+  # 头名取自 Open WebUI 的 FORWARD_USER_INFO_HEADER_* 默认值。
+  # 前提:Open WebUI 侧 ENABLE_FORWARD_USER_INFO_HEADERS=True,
+  #      且容器需重建(up -d)而非 restart —— restart 不重读 .env。
+  user_header_mappings:
+    - header_name: "X-OpenWebUI-User-Email"
+      litellm_user_role: "customer"
+    - header_name: "X-OpenWebUI-User-Id"
+      litellm_user_role: "internal_user"

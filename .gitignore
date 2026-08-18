@@ -1,0 +1,18 @@
+# 真实配置与密钥 —— 模板见 .env.example
+.env
+
+# 上游真实配置(含 API key 与管理密钥),模板见 config.example.yaml
+cliproxyapi/config.yaml
+
+# 上游 OAuth 凭据与运行日志
+cliproxyapi/auths/
+cliproxyapi/logs/
+
+# LiteLLM 配置含 master_key,按需决定是否提交
+# litellm/config.yaml
+
+# 备份与临时文件
+*.bak
+*.tar.gz
+backup-*.sql
+.DS_Store

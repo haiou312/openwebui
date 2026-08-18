@@ -1,0 +1,45 @@
+# =====================================================================
+# CLIProxyAPI —— 上游模型供应商(独立部署)
+#
+# 这份编排【故意】与上级目录的主栈分开:
+#   - 独立的 project name,不与 ai-stack 合并
+#   - 独立的网络,【不接入 ai-net】
+#   - 独立的生命周期,主栈 down/up 与它无关
+#
+# 它对主栈而言是一个外部 API,地位等同 OpenRouter 或 OpenAI ——
+# 主栈通过网络地址访问它,没有任何内网特权。
+#
+# 启动:  cd cliproxyapi && docker compose up -d
+# 停止:  cd cliproxyapi && docker compose down
+#
+# 主栈侧只需在上级目录 .env 里指向它:
+#   UPSTREAM_API_BASE=http://host.docker.internal:8317/v1
+# =====================================================================
+
+name: cliproxyapi
+
+services:
+  cli-proxy-api:
+    image: eceasy/cli-proxy-api:latest
+    container_name: cli-proxy-api
+    restart: unless-stopped
+
+    ports:
+      # 只绑 127.0.0.1,不对局域网暴露。
+      # 主栈容器经 host.docker.internal 访问(macOS 由 Docker Desktop 转发)。
+      - "127.0.0.1:8317:8317"     # OpenAI 兼容 API + 管理面板
+      - "127.0.0.1:8085:8085"     # OAuth 回调(Gemini)
+      - "127.0.0.1:1455:1455"     # OAuth 回调(Codex)
+      - "127.0.0.1:54545:54545"   # OAuth 回调(Claude)
+
+    volumes:
+      - ./config.yaml:/CLIProxyAPI/config.yaml
+      # 登录凭据。重建容器不会丢登录态。
+      - ./auths:/root/.cli-proxy-api
+      - ./logs:/CLIProxyAPI/logs
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

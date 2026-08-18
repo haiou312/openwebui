@@ -1,0 +1,87 @@
+# =====================================================================
+# CLIProxyAPI 配置模板 —— 复制为 config.yaml 后填入你自己的值
+#
+#   cd cliproxyapi && cp config.example.yaml config.yaml
+#
+# config.yaml 含真实密钥,已被 .gitignore 排除,不要提交版本库。
+# =====================================================================
+
+# =====================================================================
+# CLIProxyAPI 配置
+# 官方完整样例(35KB,含全部可选项)在镜像里,随时可查:
+#   docker run --rm --entrypoint sh eceasy/cli-proxy-api:latest \
+#     -c 'cat /CLIProxyAPI/config.example.yaml'
+# =====================================================================
+
+# 留空 = 绑定所有网卡。容器内必须如此,否则同网络的 open-webui 连不上。
+# 对外安全性由 compose 里的 127.0.0.1 端口绑定保证。
+host: ""
+port: 8317
+# 登录凭据目录。已挂载到宿主机 ./cliproxyapi/auths,重建容器不会丢登录态。
+auth-dir: "/root/.cli-proxy-api"
+# 调用方(Open WebUI)使用的 API key,请求头 Authorization: Bearer <key>
+# 可以配多个,分发给不同调用方
+api-keys:
+  - "<自行生成:openssl rand -hex 20,前缀 sk- 即可>"
+# 管理 API / 控制面板
+remote-management:
+# 经由 docker 端口映射进来的请求源 IP 是网桥地址而非 127.0.0.1,
+# 所以这里必须 true;实际暴露面已被 compose 的 127.0.0.1 绑定限制在本机
+  allow-remote: true
+# 填明文即可,程序启动时会自动 bcrypt 哈希并覆写回本文件 ——
+# 所以重启后这里会变成 $2a$... ,但登录用的仍是你填的明文。
+  secret-key: "<填明文,程序启动时会自动哈希并覆写本文件>"
+  disable-control-panel: false
+# 日志
+debug: false
+logging-to-file: true
+logs-max-total-size-mb: 200
+# 不上报使用统计
+usage-statistics-enabled: false
+# 访问上游需要走代理时填,例: http://host.docker.internal:7890
+proxy-url: ""
+# 失败重试次数
+request-retry: 3
+# 配额打满时的自动切换行为
+quota-exceeded:
+  switch-project: true
+  switch-preview-model: true
+# 多个凭据之间的调度策略
+routing:
+  strategy: "round-robin"
+  session-affinity: false
+
+# ---------------------------------------------------------------------
+# 模型来源(二选一或并存)
+#
+# A) CLI 账号 OAuth 登录 —— CLIProxyAPI 的主用途,用订阅额度而非 API 计费。
+#    v7.2.118 实际支持的登录参数(来自 --help):
+#      -claude-login        -codex-login    -codex-device-login
+#      -antigravity-login   -kimi-login     -xai-login
+#      -vertex-import <service-account.json>
+#    容器内没有浏览器,必须加 -no-browser,然后把打印出的链接贴到宿主机浏览器打开:
+#      docker exec -it cli-proxy-api /CLIProxyAPI/CLIProxyAPI -claude-login -no-browser
+#    回调端口 1455 / 54545 / 8085 已映射到 127.0.0.1,浏览器能正常跳回。
+#    登录结果落在 ./cliproxyapi/auths/,重建容器不丢。
+#    也可以直接在管理面板 http://127.0.0.1:8317/management.html 里操作。
+#
+# B) 直接挂第三方 API key,取消注释按需填写:
+#
+# gemini-api-key:
+#   - api-key: "AIzaSy..."
+#
+# claude-api-key:
+#   - api-key: "sk-ant-..."
+#
+# codex-api-key:
+#   - api-key: "sk-..."
+#
+# openai-compatibility:
+#   - name: "openrouter"
+#     base-url: "https://openrouter.ai/api/v1"
+#     api-key-entries:
+#       - api-key: "sk-or-v1-..."
+#     models:
+#       - name: "deepseek/deepseek-chat"
+#         alias: "deepseek-chat"
+# ---------------------------------------------------------------------

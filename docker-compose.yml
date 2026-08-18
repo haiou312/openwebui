@@ -1,0 +1,211 @@
+name: ai-stack
+
+services:
+  # ===================================================================
+  # PostgreSQL + pgvector
+  # 同时承载关系数据和向量数据:
+  # Open WebUI 的 PGVECTOR_DB_URL 默认回落到 DATABASE_URL,共用一个库。
+  # ===================================================================
+  postgres:
+    image: pgvector/pgvector:pg17
+    container_name: postgres
+    restart: unless-stopped
+
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER:-openwebui}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?POSTGRES_PASSWORD 必须在 .env 里设置}
+      - POSTGRES_DB=${POSTGRES_DB:-openwebui}
+
+    # 不对外发布端口。只有 ai-net 内的容器能连,宿主机想连时再临时加映射。
+    expose:
+      - "5432"
+
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      # 首次初始化时创建 litellm 库。仅在数据卷为空时执行一次,
+      # 缺了它 litellm 会因为连不上自己的库而启动失败。
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+
+    networks:
+      - ai-net
+
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-openwebui} -d ${POSTGRES_DB:-openwebui}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ===================================================================
+  # LiteLLM —— guardrail 层
+  # 夹在 Open WebUI 和 CLIProxyAPI 中间做内容检测。
+  # 检测模型走 cli-proxy-api(与主流量同一上游),生产无额外依赖。
+  #
+  # 取代了原先的 NeMo Guardrails:NeMo 0.23.0 不支持流式与工具并存,
+  # 而 Open WebUI 默认流式、Open Terminal 依赖工具调用。
+  # ===================================================================
+  litellm:
+    image: ghcr.io/berriai/litellm:main-latest
+    container_name: litellm
+    restart: unless-stopped
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+
+    environment:
+      # 检测模型的位置与行为,被 content_guard.py 读取
+      # 上游 API。本栈不含模型供应商 —— 任何 OpenAI 兼容端点均可。
+      # config.yaml 里的 os.environ/UPSTREAM_* 也从这两个变量取值。
+      - UPSTREAM_API_BASE=${UPSTREAM_API_BASE:?UPSTREAM_API_BASE 必须在 .env 里设置}
+      - UPSTREAM_API_KEY=${UPSTREAM_API_KEY:?UPSTREAM_API_KEY 必须在 .env 里设置}
+      # 审查模型默认与主流量同上游。想让审查走另一家(比如更便宜的供应商),
+      # 在 .env 里单独设这两项即可;留空则回落到上面的 UPSTREAM_*。
+      - GUARD_API_BASE=${GUARD_API_BASE:-}
+      - GUARD_API_KEY=${GUARD_API_KEY:-}
+      # 选型依据(6 样本实测,3 恶意 + 3 正常,判准均为 6/6):
+      #   gpt-5.4-mini  云端      2233ms  <- 采用,无本地依赖
+      #   gemma3:4b     容器CPU   2366ms  (需多拉 3.3GB 模型+一份内存)
+      #   gemma3:4b     原生Metal  698ms  (最快,但依赖宿主机装 Ollama,
+      #                                    host.docker.internal 生产不成立)
+      # 容器 CPU 与云端延迟基本持平,故取无依赖的云端方案。
+      # 早期淘汰:gemma4:12b 15s / gemma3:1b 无判别力 / llama-guard3 中文漏判
+      - GUARD_MODEL=gpt-5.4-mini
+      - GUARD_TIMEOUT=120
+      # 检测服务不可用时放行(可用性优先)。合规优先则设 false。
+      - GUARD_FAIL_OPEN=true
+      - LITELLM_MASTER_KEY=${LITELLM_MASTER_KEY:?LITELLM_MASTER_KEY 必须在 .env 里设置}
+      # 独立的 litellm 库(与 open-webui 的库隔离),用于请求日志、
+      # 花费统计、虚拟 key。启用后 /ui 的 Logs/Spend 页面才有数据。
+      - DATABASE_URL=postgresql://${POSTGRES_USER:-openwebui}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD 必须在 .env 里设置}@postgres:5432/litellm
+      # 允许在 UI 里增删模型并存库(否则模型只读取自 config.yaml)
+      - STORE_MODEL_IN_DB=true
+
+    ports:
+      - "127.0.0.1:${LITELLM_PORT:-4000}:4000"
+
+    volumes:
+      - ./litellm/config.yaml:/app/config.yaml:ro
+      # 挂到 /app/ 根下,配置里按 content_guard.ContentGuard 引用
+      - ./litellm/guards/content_guard.py:/app/content_guard.py:ro
+
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+    networks:
+      - ai-net
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ===================================================================
+  # Open Terminal
+  # 给 agent 的行动层:真实 shell、文件、包管理、进程、预览
+  # ===================================================================
+  open-terminal:
+    image: ghcr.io/open-webui/open-terminal:latest
+    container_name: open-terminal
+    restart: unless-stopped
+
+    # 必须 root。镜像默认以 uid 1000(user)运行且未安装 sudo,
+    # 多用户模式的 check_environment() 会因此直接 RuntimeError 退出。
+    user: "0:0"
+
+    environment:
+      # Open WebUI 侧填的 API Key,auth_type=bearer
+      - OPEN_TERMINAL_API_KEY=${OPEN_TERMINAL_API_KEY:?OPEN_TERMINAL_API_KEY 必须在 .env 里设置}
+      # 按 X-User-Id 给每个用户建独立 Linux 账户,sudo -u 执行 + home chmod 700
+      - OPEN_TERMINAL_MULTI_USER=true
+
+    ports:
+      # 只绑 127.0.0.1。open-webui 走 ai-net 内网直连,不经过这里。
+      - "127.0.0.1:${OPEN_TERMINAL_PORT:-8000}:8000"
+
+    volumes:
+      # 挂 /home 而非 /home/user:多用户模式下每个账户的家目录都在 /home 下
+      - open-terminal-home:/home
+
+    networks:
+      - ai-net
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ===================================================================
+  # Open WebUI
+  # ===================================================================
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:${WEBUI_DOCKER_TAG:-main}
+    container_name: open-webui
+    restart: unless-stopped
+
+    depends_on:
+      # 等 Postgres 真正可接受连接再启动,否则首次迁移会失败
+      postgres:
+        condition: service_healthy
+
+    ports:
+      # 宿主机端口:容器端口(容器内固定 8080)
+      - "${OPEN_WEBUI_PORT:-3000}:8080"
+
+    # 所有可自定义项都在 .env 里
+    env_file:
+      - .env
+
+    environment:
+      # 访问 LiteLLM 用的凭据就是 LiteLLM 的 master key。
+      # 在这里显式覆盖 env_file,让它只有一个来源 ——
+      # 否则 .env 里要维护两个必须相同的值,改一个漏一个就 401。
+      - OPENAI_API_KEY=${LITELLM_MASTER_KEY:?LITELLM_MASTER_KEY 必须在 .env 里设置}
+
+    volumes:
+      # 数据库、上传文件、向量库、头像等全部持久化在这个卷里
+      - open-webui-data:/app/backend/data
+
+    networks:
+      - ai-net
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8080/health',timeout=5).status==200 else 1)"
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 90s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+# 两个服务共处的内部网络。
+# 在这个网络里可以直接用服务名当主机名互访:
+#   open-webui  →  http://cli-proxy-api:8317/v1
+networks:
+  ai-net:
+    name: ai-net
+    driver: bridge
+
+volumes:
+  open-webui-data:
+    name: open-webui-data
+  open-terminal-home:
+    name: open-terminal-home
+  postgres-data:
+    name: postgres-data
