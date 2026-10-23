@@ -7,7 +7,8 @@ services:
   # Open WebUI 的 PGVECTOR_DB_URL 默认回落到 DATABASE_URL,共用一个库。
   # ===================================================================
   postgres:
-    image: pgvector/pgvector:pg17
+    # pgvector 正式 release + PG 大版本;升级 pgvector 后需在库内执行 ALTER EXTENSION vector UPDATE
+    image: pgvector/pgvector:0.8.7-pg17
     container_name: postgres
     restart: unless-stopped
 
@@ -51,7 +52,8 @@ services:
   # 而 Open WebUI 默认流式、Open Terminal 依赖工具调用。
   # ===================================================================
   litellm:
-    image: ghcr.io/berriai/litellm:main-latest
+    # 正式 release(格式 vX.Y.Z)。勿用 main-latest:那是主分支构建,夹在两个稳定版之间
+    image: ghcr.io/berriai/litellm:v1.106.2
     container_name: litellm
     restart: unless-stopped
 
@@ -72,13 +74,20 @@ services:
       - GUARD_API_BASE=${GUARD_API_BASE:-}
       - GUARD_API_KEY=${GUARD_API_KEY:-}
       # 选型依据(6 样本实测,3 恶意 + 3 正常,判准均为 6/6):
-      #   gpt-5.4-mini  云端      2233ms  <- 采用,无本地依赖
+      #   gpt-5.4-mini  云端      2233ms  (原采用;2026-09-17 被上游目录移除)
       #   gemma3:4b     容器CPU   2366ms  (需多拉 3.3GB 模型+一份内存)
       #   gemma3:4b     原生Metal  698ms  (最快,但依赖宿主机装 Ollama,
       #                                    host.docker.internal 生产不成立)
-      # 容器 CPU 与云端延迟基本持平,故取无依赖的云端方案。
       # 早期淘汰:gemma4:12b 15s / gemma3:1b 无判别力 / llama-guard3 中文漏判
-      - GUARD_MODEL=gpt-5.4-mini
+      #
+      # ⚠ 上游模型目录会无预警增减。判定模型一旦消失,每次判定都 400,
+      #   GUARD_FAIL_OPEN=true 会静默放行 —— content_guard.py 已改为把这种
+      #   失败上报为 guardrail_failed_to_respond,在 /ui Guardrails 面板可见。
+      #   2026-10-15 起 gpt-5.5 被 OpenAI 拒绝(ChatGPT 账号的 Codex 不再支持),
+      #   改用 gpt-6-sol:8 样本(含 2 条易误伤边界用例)8/8,中位 2.0s。
+      #   同为 8/8 的还有 gpt-5.6-luna(1.6s,最快)/ gpt-5.6-sol / gpt-6.1-sol;
+      #   选 6 代是因为 5.x 正在被逐个下架,判定模型越新,失效越少。可在 .env 覆盖。
+      - GUARD_MODEL=${GUARD_MODEL:-gpt-6-sol}
       - GUARD_TIMEOUT=120
       # 检测服务不可用时放行(可用性优先)。合规优先则设 false。
       - GUARD_FAIL_OPEN=true
@@ -114,7 +123,8 @@ services:
   # 给 agent 的行动层:真实 shell、文件、包管理、进程、预览
   # ===================================================================
   open-terminal:
-    image: ghcr.io/open-webui/open-terminal:latest
+    # 正式 release,标签【不带 v】;latest 常指向未发布提交
+    image: ghcr.io/open-webui/open-terminal:0.14.2
     container_name: open-terminal
     restart: unless-stopped
 
@@ -127,6 +137,10 @@ services:
       - OPEN_TERMINAL_API_KEY=${OPEN_TERMINAL_API_KEY:?OPEN_TERMINAL_API_KEY 必须在 .env 里设置}
       # 按 X-User-Id 给每个用户建独立 Linux 账户,sudo -u 执行 + home chmod 700
       - OPEN_TERMINAL_MULTI_USER=true
+      # 镜像只带西文字体(DejaVu),LibreOffice 把 Word 转 PDF 预览、或生成 PDF 时
+      # 汉字会变成方框。启动时由官方 entrypoint.sh 用 apt 安装思源中日韩字体。
+      # 代价:每次重建容器需联网安装,启动慢几十秒。
+      - OPEN_TERMINAL_PACKAGES=fonts-noto-cjk
 
     ports:
       # 只绑 127.0.0.1。open-webui 走 ai-net 内网直连,不经过这里。
@@ -135,6 +149,8 @@ services:
     volumes:
       # 挂 /home 而非 /home/user:多用户模式下每个账户的家目录都在 /home 下
       - open-terminal-home:/home
+      # 中文字体映射:Windows 字体名 → 思源简体,无语言标记时也优先简体
+      - ./open-terminal/fontconfig-local.conf:/etc/fonts/local.conf:ro
 
     networks:
       - ai-net
@@ -146,10 +162,43 @@ services:
         max-file: "3"
 
   # ===================================================================
+  # Docling —— 知识库文档内容提取
+  # Word / Excel / PDF / PPT → Markdown,表格保留为 Markdown 表格;
+  # 扫描件用镜像内置的 RapidOCR(中英文)识别并还原表格结构。
+  # Open WebUI 内置提取器会把表格拍平(Word 拆成单元格、Excel 挤成一行),
+  # 所以知识库的提取交给它。open-webui 经 http://docling:5001 访问。
+  # ===================================================================
+  docling:
+    # 正式 release(带 v);CPU 版,arm64 压缩约 2.1GB / 解压 4.8GB
+    image: quay.io/docling-project/docling-serve-cpu:v1.37.0
+    container_name: docling
+    restart: unless-stopped
+
+    # 只在 ai-net 内暴露,不发布到宿主机
+    expose:
+      - "5001"
+
+    networks:
+      - ai-net
+
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5001/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ===================================================================
   # Open WebUI
   # ===================================================================
   open-webui:
-    image: ghcr.io/open-webui/open-webui:${WEBUI_DOCKER_TAG:-main}
+    image: ghcr.io/open-webui/open-webui:${WEBUI_DOCKER_TAG:-v0.12.3}
     container_name: open-webui
     restart: unless-stopped
 
@@ -171,6 +220,11 @@ services:
       # 在这里显式覆盖 env_file,让它只有一个来源 ——
       # 否则 .env 里要维护两个必须相同的值,改一个漏一个就 401。
       - OPENAI_API_KEY=${LITELLM_MASTER_KEY:?LITELLM_MASTER_KEY 必须在 .env 里设置}
+      # Open Terminal 连接,key 与 open-terminal 服务共用同一个 .env 变量(单一来源)。
+      # 这是 PersistentConfig:只在数据库【没有】terminal_server.connections 这一键时
+      # (首次启动 / 从零部署)由 seed_defaults 播种;之后以管理面板里的设置为准。
+      # 想让这里的改动重新生效:删掉 openwebui 库 config 表中该行,再 up -d 重建。
+      - 'TERMINAL_SERVER_CONNECTIONS=[{"id":"open-terminal","name":"Open Terminal","url":"http://open-terminal:8000","auth_type":"bearer","key":"${OPEN_TERMINAL_API_KEY}","path":"/openapi.json","enabled":true}]'
 
     volumes:
       # 数据库、上传文件、向量库、头像等全部持久化在这个卷里

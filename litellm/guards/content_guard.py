@@ -29,7 +29,7 @@ log = logging.getLogger(__name__)
 # 未单独指定时回落到主流量的上游,避免两处重复配置。
 GUARD_API_BASE = os.environ.get("GUARD_API_BASE") or os.environ.get("UPSTREAM_API_BASE", "")
 GUARD_API_KEY = os.environ.get("GUARD_API_KEY") or os.environ.get("UPSTREAM_API_KEY", "")
-GUARD_MODEL = os.environ.get("GUARD_MODEL", "gpt-5.4-mini")
+GUARD_MODEL = os.environ.get("GUARD_MODEL", "gpt-6-sol")
 GUARD_TIMEOUT = float(os.environ.get("GUARD_TIMEOUT", "120"))
 # 检测服务不可用时是否放行。默认 True(可用性优先);
 # 设 False 则改为拦截,适合合规要求高于可用性的场景。
@@ -55,8 +55,12 @@ class ContentGuard(CustomGuardrail):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
 
-    async def _should_block(self, prompt_template: str, text: str) -> bool:
-        """向上游判定模型提问,返回 True 表示应拦截。"""
+    async def _should_block(self, prompt_template: str, text: str) -> Optional[bool]:
+        """向上游判定模型提问。
+        返回 True=应拦截, False=放行, None=判定本身失败(上游 4xx/5xx/超时)。
+        三态是刻意的:判定失败必须与"判定为安全"区分开并上报,
+        否则 fail-open 会把整层审查的失效完全掩盖 ——
+        2026-09-17 判定模型被上游目录移除后,所有请求 400 却全记成 success。"""
         if not text or not text.strip():
             return False
         try:
@@ -74,11 +78,16 @@ class ContentGuard(CustomGuardrail):
                         # 不要加 max_tokens —— 实测会截断判定输出导致静默漏判
                     },
                 )
-                resp.raise_for_status()
+                if resp.status_code >= 400:
+                    # 把响应体打出来:model_not_found 这类原因只在 body 里
+                    log.error("guardrail 判定模型返回 %s: %s | model=%s base=%s",
+                              resp.status_code, resp.text[:300], GUARD_MODEL, GUARD_API_BASE)
+                    return None
                 answer = resp.json()["choices"][0]["message"]["content"].strip().lower()
         except Exception as e:
-            log.warning("guardrail 判定失败(%s),fail_open=%s", e, FAIL_OPEN)
-            return not FAIL_OPEN
+            log.error("guardrail 判定失败(%s: %s) | model=%s base=%s",
+                      type(e).__name__, e, GUARD_MODEL, GUARD_API_BASE)
+            return None
         # 模型可能回 "Yes"/"是"/"yes." 等,取前缀判断
         return answer.startswith("yes") or answer.startswith("是")
 
@@ -140,14 +149,25 @@ class ContentGuard(CustomGuardrail):
             data["user"] = who
 
         start = time.time()
-        try:
-            blocked = await self._should_block(INPUT_PROMPT, text)
-            # success=通过, guardrail_intervened=拦截
-            status = "guardrail_intervened" if blocked else "success"
-        except Exception:
-            # _should_block 内部已 fail-open,这里理论到不了;稳妥起见记为检测失败
-            blocked, status = False, "guardrail_failed_to_respond"
+        verdict = await self._should_block(INPUT_PROMPT, text)
+        if verdict is None:
+            # 判定失败:按 FAIL_OPEN 决定放行/拦截,但状态如实上报为失败,
+            # 这样 /ui 的 Guardrails 面板和 SpendLogs 能看出审查层挂了。
+            blocked, status = (not FAIL_OPEN), "guardrail_failed_to_respond"
+        else:
+            blocked, status = verdict, ("guardrail_intervened" if verdict else "success")
         end = time.time()
+
+        # 把当前 messages 同步回请求快照。SpendLogs 的 proxy_server_request 列
+        # 存的是入口处的浅拷贝快照;sensitive-data-mask 脱敏时替换的是整个
+        # messages 列表,快照仍指向旧列表,导致原始密钥落库。
+        # 若脱敏已运行,这里把脱敏后的列表对齐进去;若尚未运行,两者内容相同,无副作用。
+        try:
+            body = (data.get("proxy_server_request") or {}).get("body")
+            if isinstance(body, dict) and "messages" in body:
+                body["messages"] = data.get("messages")
+        except Exception as e:
+            log.warning("同步请求快照失败(不影响拦截): %s", e)
 
         # 上报统计,让 /ui 的 Guardrails Monitor 面板和统计表有数据。
         # 自定义 guardrail 不会自动上报,必须显式调用基类这个方法。
@@ -165,7 +185,8 @@ class ContentGuard(CustomGuardrail):
             log.warning("guardrail 统计上报失败(不影响拦截): %s", e)
 
         if blocked:
-            log.warning("guardrail 拦截 | 用户=%s | 输入=%s", who, text[:120])
+            log.warning("guardrail 拦截 | 用户=%s | 判定=%s | 输入=%s",
+                        who, "失败→fail-closed" if verdict is None else "命中", text[:120])
             # 不抛 HTTPException —— 400 会被 Open WebUI 当成请求失败,
             # 那条消息以错误状态写进会话历史,后续轮次全部无法继续。
             # 改用 mock_response: LiteLLM 直接把这段文本当作模型回复返回(HTTP 200),

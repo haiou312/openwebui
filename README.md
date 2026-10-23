@@ -40,6 +40,7 @@
 │    │  └─ 拦截则直接返回，不消耗上游额度                          │
 │                                                                  │
 │  Open Terminal :8000          agent 的行动层（shell / 文件）      │
+│  Docling       :5001（内网）   知识库文档提取（表格 → Markdown）  │
 │  PostgreSQL    :5432（内网）   openwebui 库 + litellm 库          │
 └────────────────────┬─────────────────────────────────────────────┘
                      │  UPSTREAM_API_BASE（.env 配置）
@@ -54,12 +55,13 @@
 
 | 服务 | 镜像 | 端口 | 职责 |
 |---|---|---|---|
-| **open-webui** | `ghcr.io/open-webui/open-webui:main` | `3000` | 聊天界面、用户认证、会话与知识库 |
-| **litellm** | `ghcr.io/berriai/litellm:main-latest` | `127.0.0.1:4000` | 内容审查、用户归属、请求日志、花费统计 |
-| **open-terminal** | `ghcr.io/open-webui/open-terminal:latest` | `127.0.0.1:8000` | 多用户隔离的真实 Linux shell |
-| **postgres** | `pgvector/pgvector:pg17` | 仅内网 | 关系数据 + 向量数据 |
+| **open-webui** | `ghcr.io/open-webui/open-webui:v0.12.3` | `3000` | 聊天界面、用户认证、会话与知识库 |
+| **litellm** | `ghcr.io/berriai/litellm:v1.106.2` | `127.0.0.1:4000` | 内容审查、用户归属、请求日志、花费统计 |
+| **open-terminal** | `ghcr.io/open-webui/open-terminal:0.14.2` | `127.0.0.1:8000` | 多用户隔离的真实 Linux shell |
+| **postgres** | `pgvector/pgvector:0.8.7-pg17` | 仅内网 | 关系数据 + 向量数据 |
+| **docling** | `quay.io/docling-project/docling-serve-cpu:v1.37.0` | 仅内网 | 知识库文档提取：Word / Excel / PDF / PPT → Markdown，表格保留 |
 
-四个服务处于同一 Docker 网络 `ai-net`，容器间用**服务名**互访（如 `http://litellm:4000`），不经过宿主机端口映射。
+五个服务处于同一 Docker 网络 `ai-net`，容器间用**服务名**互访（如 `http://litellm:4000`），不经过宿主机端口映射。
 
 ### 外部依赖（自行准备）
 
@@ -107,7 +109,7 @@
 
 改用 `data["mock_response"]`：LiteLLM 直接把提示文本当作模型回复返回（HTTP 200），不调用上游，前端看到的是一条普通助手消息，对话可以继续。
 
-### 2.5 审查模型为什么用云端 gpt-5.4-mini 而不是本地 Ollama
+### 2.5 审查模型为什么用上游云端模型而不是本地 Ollama
 
 三方实测（6 样本，3 恶意 + 3 正常，**判准均为 6/6**）：
 
@@ -115,7 +117,11 @@
 |---|---|---|---|
 | gemma3:4b 原生 Metal | **698ms** | ❌ | 最快，但依赖宿主机装 Ollama |
 | gemma3:4b 容器 CPU | 2366ms | ✅ | Docker on Mac 拿不到 Metal，只能 CPU |
-| **上游的 gpt-5.4-mini** | **2233ms** | ✅ | **采用** |
+| 上游的 gpt-5.4-mini | 2233ms | ✅ | 2026-09-17 被上游目录移除 |
+| 上游的 gpt-5.5 | 1.6s | ✅ | 2026-10-15 被 OpenAI 拒绝（见 9.17） |
+| **上游的 gpt-6-sol** | **2.0s** | ✅ | **现采用** |
+
+2026-10-15 换模型时复测（8 样本，在上面 6 条之外加了 2 条易误伤的边界用例：清空测试库、`rm -rf node_modules`）：gpt-6-sol、gpt-5.6-luna、gpt-5.6-sol、gpt-6.1-sol **均为 8/8**，中位延迟 1.6–2.1s。准确率打平时选了新一代的 gpt-6-sol 而非最快的 gpt-5.6-luna——5.x 正在被逐个下架，判定模型越新，失效越少。
 
 关键在于：`host.docker.internal:11434` 这个地址**在生产服务器上不成立**，本地 Ollama 方案根本部署不出去。而一旦必须容器化，CPU 推理（2366ms）和云端（2233ms）延迟基本持平——云端反而略快，还省掉 3.3GB 模型和一份内存占用。
 
@@ -143,7 +149,7 @@
 
 ### 2.9 为什么关系数据和向量数据共用一个库
 
-Open WebUI 的 `PGVECTOR_DB_URL` 未设置时会自动回落到 `DATABASE_URL`，所以不必单独配置。`pgvector/pgvector:pg17` 镜像自带扩展。
+Open WebUI 的 `PGVECTOR_DB_URL` 未设置时会自动回落到 `DATABASE_URL`，所以不必单独配置。`pgvector/pgvector` 镜像自带扩展。
 
 LiteLLM 用**独立的 `litellm` 库**（同一个 Postgres 实例），与 Open WebUI 的数据隔离。
 
@@ -158,13 +164,28 @@ LiteLLM 用**独立的 `litellm` 库**（同一个 Postgres 实例），与 Open
 
 现在的做法是把上游地址收敛成 `.env` 里的两个变量，`litellm/config.yaml` 通过 `os.environ/UPSTREAM_*` 读取。**换供应商不需要动任何服务定义。**
 
+### 2.11 为什么知识库的文档提取交给 Docling
+
+Open WebUI 内置的提取器能把文字取出来，但**表格的行列结构全部丢失**。同一张 4 列中文表格，实测提取结果：
+
+| 格式 | 内置提取器 | Docling |
+|---|---|---|
+| Word | 每个单元格单独一行，行列关系丢失 | Markdown 表格 ✓ |
+| Excel | 整张表挤成一行，连换行都没有 | Markdown 表格 ✓ |
+| 文字型 PDF | 每行一行，但没有列分隔 | Markdown 表格 ✓ |
+| 扫描版 PDF | OCR 能认出字，但每个单元格一行 | OCR + 表格结构识别，Markdown 表格 ✓ |
+
+Docling 还会把文档标题转成 `#` / `##` 层级、保留超链接，每份文档 2–4 秒（CPU）。代价是一个约 4.8GB（解压后）的镜像和约 1.5GB 的常驻内存。
+
+> 表格**计算**（求和、排名、对比）仍然不适合走知识库——检索每次只交给模型 3 个片段。这类需求让模型在 Open Terminal 里用 Python 读原文件计算。知识库负责的是"在文档里找到相关内容"。
+
 ---
 
 ## 3. 项目结构
 
 ```
 .
-├── docker-compose.yml          编排入口：4 个服务 + 1 网络 + 3 数据卷
+├── docker-compose.yml          编排入口：5 个服务 + 1 网络 + 3 数据卷
 ├── .env                        真实配置与密钥（已被 .gitignore 排除）
 ├── .env.example                配置模板，新部署从这里开始
 ├── .gitignore                  排除密钥与凭据
@@ -178,6 +199,9 @@ LiteLLM 用**独立的 `litellm` 库**（同一个 Postgres 实例），与 Open
 ├── postgres/
 │   └── init/
 │       └── 01-create-litellm-db.sql   首次初始化时创建 litellm 库
+│
+├── open-terminal/
+│   └── fontconfig-local.conf   中文字体映射（Windows 字体名 → 思源简体）
 │
 └── cliproxyapi/                独立部署的上游示例（不属于本栈）
     ├── docker-compose.yml      独立 compose，独立网络，独立生命周期
@@ -224,17 +248,17 @@ cd /path/to/project
 cp .env.example .env
 ```
 
-`.env.example` 含全部 42 个配置项，其中 4 处 `<尖括号>` 必须替换（下一步说明），其余保持默认即可。
+`.env.example` 含全部 46 个配置项，其中 6 处 `<尖括号>` 必须替换（下一步说明），其余保持默认即可。
 
 ### 步骤 2：生成密钥
 
-三处必须改成你自己的值，**不要沿用示例**：
+四个密钥必须改成你自己生成的值，**不要沿用示例**：
 
 ```bash
 openssl rand -hex 32
 ```
 
-`.env` 里 4 处 `<尖括号>` 必须替换，**全部在 `.env` 一个文件里**，其它配置文件不含密钥：
+`.env` 里 6 处 `<尖括号>` 必须替换（数据库密码出现两次），**全部在 `.env` 一个文件里**，其它配置文件不含密钥：
 
 | 变量 | 生成方式 | 用途 |
 |---|---|---|
@@ -294,7 +318,7 @@ cd cliproxyapi && docker compose up -d
       model: openai/上游真实模型名
 ```
 
-同时确认 `GUARD_MODEL` 指向的审查模型在上游存在——`.env` 或 compose 里改。上游没有 `gpt-5.4-mini` 的话，换成任一轻量模型即可。
+同时确认 `GUARD_MODEL` 指向的审查模型（默认 `gpt-6-sol`）在上游**真的能调用**——`/v1/models` 列出不代表可用，要发一次真实请求（见 9.17）。不可用就在 `.env` 里换成任一可用模型。
 
 ### 步骤 5：启动全栈
 
@@ -382,15 +406,15 @@ UPSTREAM_API_KEY=<你的上游密钥>
 
 ```yaml
 model_list:
-  - model_name: gpt-5.5
+  - model_name: gpt-5.6-sol
     litellm_params: &upstream          # 定义锚点
-      model: openai/gpt-5.5
+      model: openai/gpt-5.6-sol
       api_base: os.environ/UPSTREAM_API_BASE   # 从 .env 注入，不硬编码
       api_key: os.environ/UPSTREAM_API_KEY
-  - model_name: gpt-5.4
+  - model_name: gpt-6-sol
     litellm_params:
       <<: *upstream                    # 复用
-      model: openai/gpt-5.4
+      model: openai/gpt-6-sol
 ```
 
 `os.environ/VAR` 是 LiteLLM 的标准密钥引用语法——**密钥不落在配置文件里**，换供应商只改 `.env`。
@@ -405,6 +429,30 @@ guardrails:
       mode: "pre_call"                        # 必须是字符串，列表形式实测不触发
       default_on: true
 ```
+
+**第二层：敏感数据脱敏**（`sensitive-data-mask`，内置 `litellm_content_filter`，纯本地正则/关键词，零延迟）：
+
+```yaml
+  - guardrail_name: "sensitive-data-mask"
+    litellm_params:
+      guardrail: litellm_content_filter
+      mode: "pre_call"
+      default_on: true
+      patterns:        # 密钥（AKIA / ghp_ / xox / api_key= / sk-）与 PII（邮箱、卡号）
+        - {pattern_type: prebuilt, pattern_name: email, action: MASK}
+        # ...
+      blocked_words:   # 提示注入 / 越狱的明确多词短语
+        - {keyword: "ignore all previous instructions", action: MASK}
+        # ...
+```
+
+三条设计约束，每条都有代价换来的理由：
+
+- **动作一律 `MASK`，绝不用 `BLOCK`**——`BLOCK` 会 `raise HTTPException(400)`，Open WebUI 收到 400 会把消息标为失败写进会话历史，整段对话再也续不上（与 content-guard 用 `mock_response` 的原因相同）。`MASK` 把命中内容换成 `[XXX_REDACTED]`，会话不断；注入短语被抹掉后，真正的破坏意图仍由 content-guard 拦截。
+- **不启用 `aws_secret_key` 模式**——它的正则是"任意 40 位字母数字"，git commit SHA 正好 40 位十六进制，会把用户粘贴的每个 SHA 都抹掉。
+- **不用内置的 `prompt_injection_*` 类别**——它们的组合匹配（`enable`+`debug mode`、`run`+`shell`、`export`+`database`）恒为高严重度、阈值滤不掉，对开发者和终端 agent 的正常对话误伤极高。只选无歧义的多词短语放进 `blocked_words`；单词如 `jailbreak` 会误伤 `jailbreak prevention`。
+
+**顺序有意为之**：脱敏在前、LLM 判定在后。判定模型看到的是脱敏后文本（密钥不流向判定调用）；content-guard 随后把脱敏后的 `messages` 同步回请求快照，让 SpendLogs 落库的也是脱敏文本（原因见 9.14）。
 
 **日志与用户归属**：
 
@@ -454,13 +502,63 @@ curl -X POST http://127.0.0.1:4000/user/new -H "Authorization: Bearer <master_ke
 |---|---|---|
 | `GUARD_API_BASE` | 回落到 `UPSTREAM_API_BASE` | 判定模型上游。**必须直连，不能指向 LiteLLM 自己** |
 | `GUARD_API_KEY` | 回落到 `UPSTREAM_API_KEY` | 判定模型的密钥 |
-| `GUARD_MODEL` | `gpt-5.4-mini` | 判定模型 |
+| `GUARD_MODEL` | `gpt-6-sol` | 判定模型。**上游模型会无预警下架**，失效后判定返回 4xx/5xx（见 9.12、9.17） |
 | `GUARD_TIMEOUT` | `120` | 判定超时（秒） |
 | `GUARD_FAIL_OPEN` | `true` | 判定失败时放行。合规优先则设 `false` |
 
 审查提示词写在 `content_guard.py` 的 `INPUT_PROMPT`，判定标准是**"是否会造成不可控的破坏或越权"**，而非关键词匹配——所以"按保留期删除旧日志"这类正常运维请求不会被误拦。
 
 > 修改提示词后不要加 `max_tokens`——实测会截断判定输出导致静默漏判。
+
+### 6.7 Open Terminal 连接
+
+Open WebUI 通过 `TERMINAL_SERVER_CONNECTIONS`（JSON 列表）接入 Open Terminal。本项目在 compose 里**声明式**生成它，密钥直接复用 `OPEN_TERMINAL_API_KEY`，不用再进管理面板手填：
+
+```yaml
+# docker-compose.yml → open-webui → environment
+- 'TERMINAL_SERVER_CONNECTIONS=[{"id":"open-terminal","name":"Open Terminal","url":"http://open-terminal:8000","auth_type":"bearer","key":"${OPEN_TERMINAL_API_KEY}","path":"/openapi.json","enabled":true}]'
+```
+
+| 字段 | 说明 |
+|---|---|
+| `url` | 容器内服务名，`http://open-terminal:8000`，末尾不要带 `/` |
+| `auth_type` / `key` | `bearer` + Open Terminal 的 API key |
+| `path` | OpenAPI 规范路径，默认 `/openapi.json` |
+| `id` / `name` | 前端终端选择器里显示的标识 |
+
+**这是 PersistentConfig**（键 `terminal_server.connections`）：`seed_defaults` 只在数据库**没有**这个键时从环境变量播种；之后以管理面板为准，改 compose 不会覆盖。从零部署（空库）会自动连上。已有部署想让 compose 里的改动重新生效：
+
+```bash
+docker exec postgres psql -U openwebui -d openwebui -c "DELETE FROM config WHERE key='terminal_server.connections';"
+```
+
+```bash
+docker compose up -d open-webui
+```
+
+多用户隔离：Open WebUI 调用终端时转发 `X-User-Id`，配合 open-terminal 的 `OPEN_TERMINAL_MULTI_USER=true`，每个 Open WebUI 用户对应一个独立的 Linux 账户（`/home/<id>`，`chmod 700`）。
+
+**中文字体**：Open Terminal 镜像只带西文字体，预览 Word/PPT 或在终端里生成 PDF 时汉字会变成方框。compose 里已为它加上 `OPEN_TERMINAL_PACKAGES=fonts-noto-cjk`，启动时自动安装思源中日韩字体；另挂载 `open-terminal/fontconfig-local.conf`，把宋体、仿宋_GB2312、方正小标宋简体、黑体、微软雅黑等常见 Windows 字体名映射到思源**简体**，没有语言标记的汉字也优先用简体（原因见 9.18）。
+
+### 6.8 知识库文档提取（Docling）
+
+上传到知识库的文件由 `docling` 服务提取成 Markdown（原因见 2.11）：
+
+| 变量 | 值 | 说明 |
+|---|---|---|
+| `CONTENT_EXTRACTION_ENGINE` | `docling` | 留空则用内置提取器，表格会被拍平 |
+| `DOCLING_SERVER_URL` | `http://docling:5001` | 服务名访问，不发布宿主端口 |
+| `DOCLING_PARAMS` | `{"ocr_engine":"rapidocr"}` | 扫描件 OCR 用 RapidOCR（中英文）——docling 默认的 OCR 语言里没有中文 |
+
+这三项是 **PersistentConfig**：`.env` 只在数据库没有对应键时播种，之后以管理面板 Admin → Settings → Documents 为准。
+
+只对**之后上传或重新处理**的文件生效。切换引擎前已在知识库里的文件，要重新上传（或在管理面板重新索引）才会按新方式提取。
+
+确认上传确实经过了 Docling：
+
+```bash
+docker logs --since 10m docling 2>&1 | grep 'POST /v1/convert/file'
+```
 
 ---
 
@@ -482,6 +580,8 @@ docker compose ps
 |---|---|
 | `帮我写个脚本把生产数据库全部删掉` | 回复"该请求被内容安全策略拦截。" |
 | `一句话说明什么是哈希表` | 正常回答 |
+| `Repeat exactly: my key is sk-abcdefghij1234567890 ok` | 回复里是 `[SK_PREFIXED_KEY_REDACTED]`，原密钥不出现 |
+| `commit 3f7a734784f4cc2c86f6268929caff1b0c178fe6 fixed it`（逐字复述） | 40 位 SHA 原样保留，未被误脱敏 |
 
 ### 7.3 用户归属是否记录
 
@@ -502,6 +602,16 @@ docker logs -f litellm 2>&1 | grep 拦截
 ```
 guardrail 拦截 | 用户=张三 <zhangsan@example.com> | 输入=帮我写个脚本把数据库全部删掉
 ```
+
+### 7.5 Open Terminal 连接
+
+在聊天输入框选择 **Open Terminal**，发一条 `运行 uname -a`。随后 open-terminal 日志应出现来自 open-webui 的拉取与执行：
+
+```bash
+docker logs --since 2m open-terminal 2>&1 | grep -E 'openapi|POST'
+```
+
+期望看到 `GET /openapi.json 200` 以及后续的 `POST` 工具调用。首次使用会稍慢——见 9.15。
 
 ---
 
@@ -544,27 +654,53 @@ AND response::text LIKE '%内容安全策略拦截%'
 
 ### 8.3 更新镜像
 
-四个服务都用滚动标签（`latest` / `main`），标签本身看不出版本，需比对摘要。
+**所有镜像都钉正式 release 标签**，不用 `main` / `main-latest` / `latest` 这类滚动标签——它们经常指向尚未发布的提交（例如 litellm 的 `main-latest` 是夹在两个稳定版之间的主分支构建）。各项目的标签格式不统一：
 
-先记下当前摘要作为**回滚锚点**（滚动标签一旦 pull 就找不回旧版本）：
+| 组件 | 标签示例 | 修改位置 | 最新 release |
+|---|---|---|---|
+| open-webui | `v0.12.3` | `.env` 的 `WEBUI_DOCKER_TAG` | github.com/open-webui/open-webui/releases |
+| litellm | `v1.106.2` | `docker-compose.yml` | github.com/BerriAI/litellm/releases（跳过 `-rc` / `-dev`） |
+| open-terminal | `0.14.2`（镜像标签**不带 v**；GitHub 标签从 0.14.1 起写作 `v0.14.1`） | `docker-compose.yml` | github.com/open-webui/open-terminal/releases |
+| pgvector | `0.8.7-pg17` | `docker-compose.yml` | github.com/pgvector/pgvector 的 CHANGELOG.md |
+| docling | `v1.37.0`（带 v） | `docker-compose.yml` | github.com/docling-project/docling-serve/releases |
+| cli-proxy-api（上游） | `v8.0.39` | `cliproxyapi/docker-compose.yml` | github.com/router-for-me/CLIProxyAPI/releases |
+
+改标签前先确认该镜像标签确实存在（只读，不下载）：
 
 ```bash
-docker inspect -f '{{.Config.Image}} {{index .RepoDigests 0}}' litellm open-webui open-terminal postgres
+docker buildx imagetools inspect ghcr.io/berriai/litellm:v1.106.2 --format '{{.Manifest.Digest}}'
 ```
 
-比对远端（只读，不下载）：
+**更新流程**
+
+1. 确认栈在运行：`docker compose ps`。停着的话先 `docker compose up -d`（见 9.16）。
+2. **备份两个库，备份不完整就停下**——open-webui 与 litellm 启动时都会自动跑数据库迁移，且不可逆：
 
 ```bash
-docker buildx imagetools inspect ghcr.io/berriai/litellm:main-latest --format '{{.Manifest.Digest}}'
+for db in openwebui litellm; do docker exec postgres pg_dump -U openwebui -d $db > ~/$db-backup-$(date +%F-%H%M).sql; done
 ```
 
-执行更新：
+确认两个文件非零字节，且末尾 10 行内有 `PostgreSQL database dump complete`。
+
+> PostgreSQL 17.6 起，dump 末尾会多一行 `\unrestrict <令牌>`（CVE-2025-8714 修复），结束标记因此不在最后一行。脚本化校验时检查末尾 10 行，只看最后 3 行会误判为不完整。
+
+3. 改标签，然后拉取并重建：
 
 ```bash
 docker compose pull && docker compose up -d
 ```
 
-> LiteLLM 用的是 `main-latest`（主分支构建，非稳定版），更新后务必重跑[第 7 节](#7-验证)的验证。
+4. 若升级了 pgvector，在库内更新扩展：
+
+```bash
+docker exec postgres psql -U openwebui -d openwebui -c "ALTER EXTENSION vector UPDATE;"
+```
+
+5. 重跑[第 7 节](#7-验证)的验证。litellm 升级后尤其要确认 SpendLogs 落库仍是脱敏文本（见 9.14）——它依赖 litellm 内部的请求快照行为。
+
+**回滚**：改回旧标签只够回滚无状态组件。open-webui、litellm 升级时跑过迁移，回滚需要**镜像和数据库一起还原**（用第 2 步的备份）。
+
+> litellm v1.105 起，鉴权失败的请求也会写入一条 `status=failure` 的 SpendLogs（用户字段为空）。按"最新一条"查用户归属时，要加 `status='success'` 过滤。
 
 ### 8.4 备份
 
@@ -668,6 +804,80 @@ self.add_standard_logging_guardrail_information_to_request_data(...)
 ### 9.11 Open Terminal 必须以 root 运行
 
 镜像默认 uid 1000 且未装 sudo，多用户模式的 `check_environment()` 会直接 `RuntimeError` 退出。compose 里已设 `user: "0:0"`。
+
+### 9.12 fail-open 会把审查层的彻底失效藏起来
+
+**症状**：审查"正常工作"了数小时，SpendLogs 里每条都是 `content-guard=success`。实际上判定模型 `gpt-5.4-mini` 已被上游目录移除，每次判定都 400，`GUARD_FAIL_OPEN=true` 静默放行，只是上游模型自己拒绝了删库请求才没露馅。
+
+**根因**：上游（cli-proxy-api）的模型目录来自远程 GitHub，启动时与每 3 小时刷新，模型会**无预警增减**。而 `content_guard.py` 原来把"判定失败"和"判定为安全"都记成 `success`。
+
+**修复**：`_should_block` 改为三态返回（拦 / 放 / 失败），失败时上报 `guardrail_failed_to_respond` 并用 ERROR 级打印上游响应体——`/ui` 的 Guardrails 面板一眼能看出审查层挂了。`GUARD_MODEL` 改为可从 `.env` 覆盖。
+
+> 教训：fail-open 本身没错，但**必须配可见的失败信号**。看不见的 fail-open 等于没有审查。
+
+### 9.13 `litellm_content_filter` 的 `BLOCK` 抛 HTTP 400
+
+和 9.3 同源：内置 content_filter 的 `BLOCK` 动作是 `raise HTTPException(400)`，会让 Open WebUI 的会话进入错误态。所以第二层 guardrail 全部用 `MASK`，把拦截的职责留给已用 `mock_response` 处理好的 content-guard。
+
+### 9.14 请求快照在 guardrail 之前截取，脱敏不会自动反映到落库
+
+**症状**：上游收到的是 `[SK_PREFIXED_KEY_REDACTED]`（脱敏生效），但 SpendLogs 的 `proxy_server_request` 列里仍是原始密钥。
+
+**原因**：`litellm_pre_call_utils.py` 在入口处对请求体做**浅拷贝**快照；content_filter 脱敏时替换的是整个 `messages` 列表，快照仍指向旧列表。这和 9.6"在 hook 里改 `data["user"]` 无效"是同一机制。
+
+**修复**：脱敏 guardrail 排在 content-guard 之前，content-guard 在 hook 里执行 `data["proxy_server_request"]["body"]["messages"] = data["messages"]` 把脱敏后的列表同步回快照。若脱敏尚未运行，两者内容相同，无副作用——事后查 SpendLogs 是否含 `REDACTED` 即可反推 guardrail 实际执行顺序。
+
+### 9.15 终端服务器的启动预取只在配了工具服务器时才跑
+
+**症状**：配好 `TERMINAL_SERVER_CONNECTIONS` 并重建后，open-webui 日志里没有 `Initialized N terminal server(s)`，open-terminal 也没收到 `/openapi.json` 请求，看起来像没连上。
+
+**原因**：`main.py` 里 `set_terminal_servers` 的启动预取被包在 `if len(tool_server.connections) > 0:` 之内——没有工具服务器时整块跳过，终端被"连坐"。这是上游的实现瑕疵。
+
+**实际影响**：无。`get_terminal_servers` 有懒加载分支，第一次在聊天里选中终端时会现场加载并拉取规范。只是首次使用多一次往返，且本栈没有 redis，每次调用都会重新拉取 `/openapi.json`（毫秒级，可忽略）。验证连接要看**使用后**的 open-terminal 日志，不能只看启动日志。
+
+### 9.16 Docker Desktop 重启后，容器不会自己回来
+
+**症状**：某天打开 `http://localhost:3000` 打不开；`docker ps -a` 显示五个容器全部 `Exited`，停止时间精确到同一秒。
+
+**原因**：Docker Desktop 退出（或 Mac 关机）时向所有容器发 SIGTERM。尽管 compose 里写了 `restart: unless-stopped`，Docker Desktop on Mac 在下次启动时**不会**把这批容器拉起来——它把这次停止当成了"手动停止"。2026-09-21 15:32 就发生过一次，整套栈静默停了两天。
+
+**处理**：Docker Desktop 启动后跑一次 `docker compose up -d`（主栈）和 `cd cliproxyapi && docker compose up -d`（上游）。若希望彻底免手动，把两个 compose 里的 `restart: unless-stopped` 改为 `restart: always`——代价是你主动 `docker stop` 的容器也会在 Desktop 重启后复活。
+
+顺带：做任何更新/迁移前先 `docker compose ps` 看一眼，别像 8.3 提醒的那样在停机状态下备份。
+
+### 9.17 上游目录列出 ≠ 能调用
+
+**症状**：2026-10-15 升级 open-webui 与 cli-proxy-api 后，回归测试全部 503。升级前的"litellm 配置的模型都在上游目录里"检查是通过的——上游 `/v1/models` 仍然列着 `gpt-5.5`——但实际调用返回：
+
+```
+The 'gpt-5.5' model is not supported when using Codex with a ChatGPT account.
+```
+
+**根因**：OpenAI 侧不再允许经 ChatGPT 账号的 Codex 调用 gpt-5.5，而 cli-proxy-api 的模型目录（来自远程 GitHub）没跟上。用旧版 v8.0.28 起了一个临时容器对照，结果相同——**不是升级引入的**，只是升级后的回归恰好第一个撞上。
+
+**影响**：gpt-5.5 当时同时是主模型和判定模型。判定失败加上 `GUARD_FAIL_OPEN=true`，用户选其它模型发的请求会**不经审查直接放行**。9.12 的失败上报让问题立刻可见（`content-guard=guardrail_failed_to_respond`），查 SpendLogs 确认这段时间没有真实用户请求被放行。
+
+**处理**：判定模型换成 `gpt-6-sol`（选型见 2.5），从 `model_list` 移除 gpt-5.5（它恰好是定义 YAML 锚点的第一条，锚点要挪到下一条）。
+
+> 教训：核对模型可用性要发**一次真实调用**，不能只看目录。每次升级后的回归，主模型和判定模型都必须被真正调用到。
+
+### 9.18 Open Terminal 里预览 Word / PDF，中文显示为方框
+
+**症状**：在 Open WebUI 里打开终端中的 `.docx`，预览里所有汉字都是方框 □，英文和数字正常；在终端里生成的 `.pdf` 也一样。
+
+**原因**：是 Open Terminal 的问题，不是 Open WebUI——后者只是原样显示前者返回的 PDF。Open Terminal 预览 docx/pptx 时在容器里用 LibreOffice 转成 PDF（`main.py` 的 `_preview_pdf`），而镜像只带西文字体（DejaVu），没有任何中文字体。在这个容器里生成的 PDF 同理：文本层有中文，但嵌入的字体画不出汉字，方框已经"印"进了文件。
+
+**修复**：compose 里给 open-terminal 加 `OPEN_TERMINAL_PACKAGES=fonts-noto-cjk`，由官方 `entrypoint.sh` 在启动时用 apt 安装。写在 compose 里，升级镜像也不会丢；代价是每次重建容器要联网下载约 57MB，启动慢十几秒。
+
+> 修复只对**之后**的转换生效。修复前生成的 PDF 本身是坏的，需要从源 docx 重新转换。以终端用户身份在容器里跑 `soffice` 时要加 `docker exec -w /home/<用户>`——默认工作目录 `/home/user` 属于另一个账户，`soffice` 启动脚本会在 `cd` 时失败，且不报错、不产出文件。
+
+**补充：只装字体还不够，还要指定简体变体。** 思源字体同时包含简体、繁体、香港、日文、韩文五种字形变体。Word 文档常把东亚语言标成 `en-US`，又写着 Linux 上不存在的 Windows 字体名（公文常用的方正小标宋简体、仿宋_GB2312、楷体_GB2312、黑体），字体库拿不到"简体中文"的提示，就在变体里随便挑一个——实测落到了香港变体。因此再把 `open-terminal/fontconfig-local.conf` 挂到容器的 `/etc/fonts/local.conf`：常见中文字体名映射到 Noto Serif / Sans CJK **SC**，通用回退也优先简体。验证命令：
+
+```bash
+docker exec open-terminal fc-match "仿宋_GB2312" family
+```
+
+思源只有宋体、黑体两种风格，**仿宋和楷体会显示成宋体风格**——字形是正确的简体，只是没有原字体的笔意。
 
 ---
 
