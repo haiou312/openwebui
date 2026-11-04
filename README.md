@@ -55,11 +55,11 @@
 
 | 服务 | 镜像 | 端口 | 职责 |
 |---|---|---|---|
-| **open-webui** | `ghcr.io/open-webui/open-webui:v0.12.3` | `3000` | 聊天界面、用户认证、会话与知识库 |
-| **litellm** | `ghcr.io/berriai/litellm:v1.106.2` | `127.0.0.1:4000` | 内容审查、用户归属、请求日志、花费统计 |
-| **open-terminal** | `ghcr.io/open-webui/open-terminal:0.14.2` | `127.0.0.1:8000` | 多用户隔离的真实 Linux shell |
+| **open-webui** | `ghcr.io/open-webui/open-webui:v0.13.0` | `3000` | 聊天界面、用户认证、会话与知识库 |
+| **litellm** | `ghcr.io/berriai/litellm:v1.106.6` | `127.0.0.1:4000` | 内容审查、用户归属、请求日志、花费统计 |
+| **open-terminal** | `ghcr.io/open-webui/open-terminal:0.16.1` | `127.0.0.1:8000` | 多用户隔离的真实 Linux shell |
 | **postgres** | `pgvector/pgvector:0.8.7-pg17` | 仅内网 | 关系数据 + 向量数据 |
-| **docling** | `quay.io/docling-project/docling-serve-cpu:v1.37.0` | 仅内网 | 知识库文档提取：Word / Excel / PDF / PPT → Markdown，表格保留 |
+| **docling** | `quay.io/docling-project/docling-serve-cpu:v1.38.2` | 仅内网 | 知识库文档提取：Word / Excel / PDF / PPT → Markdown，表格保留 |
 
 五个服务处于同一 Docker 网络 `ai-net`，容器间用**服务名**互访（如 `http://litellm:4000`），不经过宿主机端口映射。
 
@@ -538,7 +538,13 @@ docker compose up -d open-webui
 
 多用户隔离：Open WebUI 调用终端时转发 `X-User-Id`，配合 open-terminal 的 `OPEN_TERMINAL_MULTI_USER=true`，每个 Open WebUI 用户对应一个独立的 Linux 账户（`/home/<id>`，`chmod 700`）。
 
-**中文字体**：Open Terminal 镜像只带西文字体，预览 Word/PPT 或在终端里生成 PDF 时汉字会变成方框。compose 里已为它加上 `OPEN_TERMINAL_PACKAGES=fonts-noto-cjk`，启动时自动安装思源中日韩字体；另挂载 `open-terminal/fontconfig-local.conf`，把宋体、仿宋_GB2312、方正小标宋简体、黑体、微软雅黑等常见 Windows 字体名映射到思源**简体**，没有语言标记的汉字也优先用简体（原因见 9.18）。
+**中文字体**：Open Terminal 0.15 起镜像自带思源中日韩字体。compose 另挂载 `open-terminal/fontconfig-local.conf`，把宋体、仿宋_GB2312、方正小标宋简体、黑体、微软雅黑等常见 Windows 字体名映射到思源**简体**，没有语言标记的汉字也优先用简体（原因见 9.18）。
+
+**浏览器与桌面已关闭**：Open Terminal 0.15 起默认开启 Browser 和 Desktop，AI 可以操作网页和图形桌面。compose 里用 `OPEN_TERMINAL_ENABLE_BROWSER=false` 和 `OPEN_TERMINAL_ENABLE_DESKTOP=false` 关掉了，原因有三：网页内容不经过 content-guard；Docker 镜像默认关闭 Chromium 沙箱；Chrome 和桌面占内存。命令行、文件浏览和文档预览不受影响。需要时删掉这两行，再重建 open-terminal 即可：
+
+```bash
+docker compose up -d --no-deps --force-recreate open-terminal
+```
 
 ### 6.8 知识库文档提取（Docling）
 
@@ -658,17 +664,17 @@ AND response::text LIKE '%内容安全策略拦截%'
 
 | 组件 | 标签示例 | 修改位置 | 最新 release |
 |---|---|---|---|
-| open-webui | `v0.12.3` | `.env` 的 `WEBUI_DOCKER_TAG` | github.com/open-webui/open-webui/releases |
-| litellm | `v1.106.2` | `docker-compose.yml` | github.com/BerriAI/litellm/releases（跳过 `-rc` / `-dev`） |
-| open-terminal | `0.14.2`（镜像标签**不带 v**；GitHub 标签从 0.14.1 起写作 `v0.14.1`） | `docker-compose.yml` | github.com/open-webui/open-terminal/releases |
+| open-webui | `v0.13.0` | `.env` 的 `WEBUI_DOCKER_TAG` | github.com/open-webui/open-webui/releases |
+| litellm | `v1.106.6` | `docker-compose.yml` | github.com/BerriAI/litellm/releases（跳过 `-rc` / `-dev`） |
+| open-terminal | `0.16.1`（镜像标签**不带 v**；GitHub 标签从 0.14.1 起写作 `v0.14.1`） | `docker-compose.yml` | github.com/open-webui/open-terminal/releases |
 | pgvector | `0.8.7-pg17` | `docker-compose.yml` | github.com/pgvector/pgvector 的 CHANGELOG.md |
-| docling | `v1.37.0`（带 v） | `docker-compose.yml` | github.com/docling-project/docling-serve/releases |
-| cli-proxy-api（上游） | `v8.0.39` | `cliproxyapi/docker-compose.yml` | github.com/router-for-me/CLIProxyAPI/releases |
+| docling | `v1.38.2`（带 v） | `docker-compose.yml` | github.com/docling-project/docling-serve/releases |
+| cli-proxy-api（上游） | `v8.0.54` | `cliproxyapi/docker-compose.yml` | github.com/router-for-me/CLIProxyAPI/releases |
 
 改标签前先确认该镜像标签确实存在（只读，不下载）：
 
 ```bash
-docker buildx imagetools inspect ghcr.io/berriai/litellm:v1.106.2 --format '{{.Manifest.Digest}}'
+docker buildx imagetools inspect ghcr.io/berriai/litellm:v1.106.6 --format '{{.Manifest.Digest}}'
 ```
 
 **更新流程**
@@ -867,7 +873,7 @@ The 'gpt-5.5' model is not supported when using Codex with a ChatGPT account.
 
 **原因**：是 Open Terminal 的问题，不是 Open WebUI——后者只是原样显示前者返回的 PDF。Open Terminal 预览 docx/pptx 时在容器里用 LibreOffice 转成 PDF（`main.py` 的 `_preview_pdf`），而镜像只带西文字体（DejaVu），没有任何中文字体。在这个容器里生成的 PDF 同理：文本层有中文，但嵌入的字体画不出汉字，方框已经"印"进了文件。
 
-**修复**：compose 里给 open-terminal 加 `OPEN_TERMINAL_PACKAGES=fonts-noto-cjk`，由官方 `entrypoint.sh` 在启动时用 apt 安装。写在 compose 里，升级镜像也不会丢；代价是每次重建容器要联网下载约 57MB，启动慢十几秒。
+**修复**：0.15.0 起镜像已内置思源中日韩字体，升到 0.15 以上即可。更早的版本要在 compose 里加 `OPEN_TERMINAL_PACKAGES=fonts-noto-cjk`，由官方 `entrypoint.sh` 在启动时用 apt 安装，每次重建容器都要联网下载约 57MB。
 
 > 修复只对**之后**的转换生效。修复前生成的 PDF 本身是坏的，需要从源 docx 重新转换。以终端用户身份在容器里跑 `soffice` 时要加 `docker exec -w /home/<用户>`——默认工作目录 `/home/user` 属于另一个账户，`soffice` 启动脚本会在 `cd` 时失败，且不报错、不产出文件。
 

@@ -53,7 +53,7 @@ services:
   # ===================================================================
   litellm:
     # 正式 release(格式 vX.Y.Z)。勿用 main-latest:那是主分支构建,夹在两个稳定版之间
-    image: ghcr.io/berriai/litellm:v1.106.2
+    image: ghcr.io/berriai/litellm:v1.106.6
     container_name: litellm
     restart: unless-stopped
 
@@ -124,7 +124,7 @@ services:
   # ===================================================================
   open-terminal:
     # 正式 release,标签【不带 v】;latest 常指向未发布提交
-    image: ghcr.io/open-webui/open-terminal:0.14.2
+    image: ghcr.io/open-webui/open-terminal:0.16.1
     container_name: open-terminal
     restart: unless-stopped
 
@@ -137,10 +137,13 @@ services:
       - OPEN_TERMINAL_API_KEY=${OPEN_TERMINAL_API_KEY:?OPEN_TERMINAL_API_KEY 必须在 .env 里设置}
       # 按 X-User-Id 给每个用户建独立 Linux 账户,sudo -u 执行 + home chmod 700
       - OPEN_TERMINAL_MULTI_USER=true
-      # 镜像只带西文字体(DejaVu),LibreOffice 把 Word 转 PDF 预览、或生成 PDF 时
-      # 汉字会变成方框。启动时由官方 entrypoint.sh 用 apt 安装思源中日韩字体。
-      # 代价:每次重建容器需联网安装,启动慢几十秒。
-      - OPEN_TERMINAL_PACKAGES=fonts-noto-cjk
+      # 关闭 0.15 起默认开启的 Browser / Desktop(AI 操作网页和图形桌面)。
+      # 原因:网页内容不经过 content-guard;Docker 镜像默认关闭 Chromium 沙箱
+      # (OPEN_TERMINAL_BROWSER_NO_SANDBOX=true);Chrome 和桌面占内存。
+      # 需要时删掉这两行,再重建 open-terminal 即可。
+      - OPEN_TERMINAL_ENABLE_BROWSER=false
+      - OPEN_TERMINAL_ENABLE_DESKTOP=false
+      # 0.15 起镜像自带思源中日韩字体,不再需要 OPEN_TERMINAL_PACKAGES 启动时安装。
 
     ports:
       # 只绑 127.0.0.1。open-webui 走 ai-net 内网直连,不经过这里。
@@ -170,7 +173,7 @@ services:
   # ===================================================================
   docling:
     # 正式 release(带 v);CPU 版,arm64 压缩约 2.1GB / 解压 4.8GB
-    image: quay.io/docling-project/docling-serve-cpu:v1.37.0
+    image: quay.io/docling-project/docling-serve-cpu:v1.38.2
     container_name: docling
     restart: unless-stopped
 
@@ -198,7 +201,7 @@ services:
   # Open WebUI
   # ===================================================================
   open-webui:
-    image: ghcr.io/open-webui/open-webui:${WEBUI_DOCKER_TAG:-v0.12.3}
+    image: ghcr.io/open-webui/open-webui:${WEBUI_DOCKER_TAG:-v0.13.0}
     container_name: open-webui
     restart: unless-stopped
 

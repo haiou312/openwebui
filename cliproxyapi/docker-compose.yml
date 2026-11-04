@@ -21,7 +21,7 @@ name: cliproxyapi
 services:
   cli-proxy-api:
     # 正式 release,标签带 v
-    image: eceasy/cli-proxy-api:v8.0.39
+    image: eceasy/cli-proxy-api:v8.0.54
     container_name: cli-proxy-api
     restart: unless-stopped
 

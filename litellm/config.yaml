@@ -49,6 +49,10 @@ model_list:
     litellm_params:
       <<: *upstream
       model: openai/gpt-6.1-sol
+  - model_name: gpt-6.1-terra
+    litellm_params:
+      <<: *upstream
+      model: openai/gpt-6.1-terra
   - model_name: codex-auto-review
     litellm_params:
       <<: *upstream
