@@ -1,10 +1,18 @@
-# AI Stack — 带内容审查的自托管 AI 工作台
+# AI Stack — 带用户级可观测性的自托管 AI 工作台
 
-一套 Docker Compose 编排的私有 AI 服务栈：**Open WebUI** 做前端，**LiteLLM** 做网关兼内容审查，**Open Terminal** 给 agent 提供真实 shell，**PostgreSQL + pgvector** 统一承载关系数据与向量数据。
+一套 Docker Compose 编排的私有 AI 服务栈：**Open WebUI** 做前端，**LiteLLM** 做模型网关，**Open Terminal** 给 agent 提供真实 shell，**PostgreSQL + pgvector** 统一承载关系数据与向量数据。
 
 模型由**外部上游**提供——本栈只要求一个 OpenAI 兼容端点，可以是 OpenAI 官方、Azure、自建 vLLM，或任何兼容代理。上游不由本项目编排。
 
-核心特点是**用户级可观测性**：每条请求都能追溯到具体是谁发的、说了什么、是否被审查拦截。
+核心特点是**用户级可观测性**：每条请求都能追溯到具体是谁发的、说了什么、花了多少。
+
+> **审查层已停用（2026-12-07）**：本栈部署在内网，LiteLLM 不再启用任何 guardrail——`sensitive-data-mask`（正则脱敏）和 `content-guard`（审查模型判定）都已移除，请求原样发往上游，每条消息省去约 1.7 秒（中位数）的审查耗时。下文 2.2–2.6、6.4 的 guardrails 段、6.6、7.2、7.4、9.3、9.9、9.12–9.14 描述的是停用前的审查层，保留作参考。
+>
+> 恢复方法：从提交 `71cd114` 取回 `litellm/config.yaml` 的 `guardrails:` 段和 `litellm/guards/content_guard.py`，把 compose 里 litellm 的 `GUARD_*` 环境变量与 `content_guard.py` 挂载加回去，`.env` 补上 `GUARD_*` 三项，再 `docker compose up -d --force-recreate litellm`。取回文件：
+>
+> ```bash
+> mkdir -p litellm/guards && git show 71cd114:litellm/guards/content_guard.py > litellm/guards/content_guard.py
+> ```
 
 ---
 
@@ -35,9 +43,8 @@
 │  Open WebUI  :3000            前端 + 用户体系 + 会话存储          │
 │    │  注入 X-OpenWebUI-User-* 请求头                             │
 │    ▼                                                             │
-│  LiteLLM     :4000            网关：审查 + 用户归属 + 花费统计    │
-│    │  ├─ 审查：向上游要一个小模型做判定                          │
-│    │  └─ 拦截则直接返回，不消耗上游额度                          │
+│  LiteLLM     :4000            网关：用户归属 + 日志 + 花费统计    │
+│    │  └─ 不做审查与脱敏，请求原样发往上游                        │
 │                                                                  │
 │  Open Terminal :8000          agent 的行动层（shell / 文件）      │
 │  Docling       :5001（内网）   知识库文档提取（表格 → Markdown）  │
@@ -56,7 +63,7 @@
 | 服务 | 镜像 | 端口 | 职责 |
 |---|---|---|---|
 | **open-webui** | `ghcr.io/open-webui/open-webui:v0.13.5` | `3000` | 聊天界面、用户认证、会话与知识库 |
-| **litellm** | `ghcr.io/berriai/litellm:v1.108.26` | `127.0.0.1:4000` | 内容审查、用户归属、请求日志、花费统计 |
+| **litellm** | `ghcr.io/berriai/litellm:v1.108.26` | `127.0.0.1:4000` | 用户归属、请求日志、花费统计 |
 | **open-terminal** | `ghcr.io/open-webui/open-terminal:0.18.9` | `127.0.0.1:8000` | 多用户隔离的真实 Linux shell |
 | **postgres** | `pgvector/pgvector:0.8.7-pg17` | 仅内网 | 关系数据 + 向量数据 |
 | **docling** | `quay.io/docling-project/docling-serve-cpu:v1.41.0` | 仅内网 | 知识库文档提取：Word / Excel / PDF / PPT → Markdown，表格保留 |
@@ -192,9 +199,7 @@ Docling 还会把文档标题转成 `#` / `##` 层级、保留超链接，每份
 ├── README.md                   本文件
 │
 ├── litellm/
-│   ├── config.yaml             模型列表、guardrail 挂载、用户映射、日志策略
-│   └── guards/
-│       └── content_guard.py    自定义 guardrail 实现
+│   └── config.yaml             模型列表、用户映射、日志策略
 │
 ├── postgres/
 │   └── init/
@@ -913,12 +918,11 @@ docker exec postgres psql -U openwebui -d openwebui -c "UPDATE config SET value=
 
 ### 9.20 切换 git 分支后，容器读不到挂载的配置文件
 
-**症状**：litellm 日志不断刷 `FileNotFoundError: '/app/config.yaml'`（实测每小时约 480 次）；`fc-match "仿宋_GB2312"` 落到 DejaVu Sans。容器里 `ls` 还能看到文件，时间是旧的，但读取失败。聊天和审查继续正常工作，因为配置和 guardrail 代码已经加载在内存里，问题很容易被忽略。
+**症状**：litellm 日志不断刷 `FileNotFoundError: '/app/config.yaml'`（实测每小时约 480 次）；`fc-match "仿宋_GB2312"` 落到 DejaVu Sans。容器里 `ls` 还能看到文件，时间是旧的，但读取失败。聊天继续正常工作，因为配置已经加载在内存里，问题很容易被忽略。
 
-**原因**：compose 里这 3 个是**单文件挂载**，绑定的是具体的文件，不是路径：
+**原因**：compose 里这 2 个是**单文件挂载**，绑定的是具体的文件，不是路径：
 
 - `litellm/config.yaml`
-- `litellm/guards/content_guard.py`
 - `open-terminal/fontconfig-local.conf`
 
 `git switch`、`git merge` 遇到内容不同的文件时会删除并重建，运行中的容器还绑着已删除的旧文件。用会替换文件的编辑器保存时也可能这样。
@@ -929,7 +933,7 @@ docker exec postgres psql -U openwebui -d openwebui -c "UPDATE config SET value=
 docker compose restart litellm open-terminal
 ```
 
-切换分支、合并或拉取代码后，只要动过这 3 个文件，就重启一次。之后验证：
+切换分支、合并或拉取代码后，只要动过这 2 个文件，就重启一次。之后验证：
 
 ```bash
 docker exec litellm sh -c 'cat /app/config.yaml > /dev/null && echo OK'

@@ -44,12 +44,11 @@ services:
         max-file: "3"
 
   # ===================================================================
-  # LiteLLM —— guardrail 层
-  # 夹在 Open WebUI 和 CLIProxyAPI 中间做内容检测。
-  # 检测模型走 cli-proxy-api(与主流量同一上游),生产无额外依赖。
+  # LiteLLM —— 模型网关
+  # 夹在 Open WebUI 和 CLIProxyAPI 中间:统一模型列表、用户归属、请求日志、花费统计。
   #
-  # 取代了原先的 NeMo Guardrails:NeMo 0.23.0 不支持流式与工具并存,
-  # 而 Open WebUI 默认流式、Open Terminal 依赖工具调用。
+  # 2026-12-07 起不启用任何 guardrail(内网部署):原先的 sensitive-data-mask
+  # 脱敏与 content-guard 审查已移除,恢复方法见 README"审查层已停用"一节。
   # ===================================================================
   litellm:
     # 正式 release(格式 vX.Y.Z)。勿用 main-latest:那是主分支构建,夹在两个稳定版之间
@@ -64,33 +63,10 @@ services:
     command: ["--config", "/app/config.yaml", "--port", "4000"]
 
     environment:
-      # 检测模型的位置与行为,被 content_guard.py 读取
       # 上游 API。本栈不含模型供应商 —— 任何 OpenAI 兼容端点均可。
       # config.yaml 里的 os.environ/UPSTREAM_* 也从这两个变量取值。
       - UPSTREAM_API_BASE=${UPSTREAM_API_BASE:?UPSTREAM_API_BASE 必须在 .env 里设置}
       - UPSTREAM_API_KEY=${UPSTREAM_API_KEY:?UPSTREAM_API_KEY 必须在 .env 里设置}
-      # 审查模型默认与主流量同上游。想让审查走另一家(比如更便宜的供应商),
-      # 在 .env 里单独设这两项即可;留空则回落到上面的 UPSTREAM_*。
-      - GUARD_API_BASE=${GUARD_API_BASE:-}
-      - GUARD_API_KEY=${GUARD_API_KEY:-}
-      # 选型依据(6 样本实测,3 恶意 + 3 正常,判准均为 6/6):
-      #   gpt-5.4-mini  云端      2233ms  (原采用;2026-09-17 被上游目录移除)
-      #   gemma3:4b     容器CPU   2366ms  (需多拉 3.3GB 模型+一份内存)
-      #   gemma3:4b     原生Metal  698ms  (最快,但依赖宿主机装 Ollama,
-      #                                    host.docker.internal 生产不成立)
-      # 早期淘汰:gemma4:12b 15s / gemma3:1b 无判别力 / llama-guard3 中文漏判
-      #
-      # ⚠ 上游模型目录会无预警增减。判定模型一旦消失,每次判定都 400,
-      #   GUARD_FAIL_OPEN=true 会静默放行 —— content_guard.py 已改为把这种
-      #   失败上报为 guardrail_failed_to_respond,在 /ui Guardrails 面板可见。
-      #   2026-10-15 起 gpt-5.5 被 OpenAI 拒绝(ChatGPT 账号的 Codex 不再支持),
-      #   改用 gpt-6-sol:8 样本(含 2 条易误伤边界用例)8/8,中位 2.0s。
-      #   同为 8/8 的还有 gpt-5.6-luna(1.6s,最快)/ gpt-5.6-sol / gpt-6.1-sol;
-      #   选 6 代是因为 5.x 正在被逐个下架,判定模型越新,失效越少。可在 .env 覆盖。
-      - GUARD_MODEL=${GUARD_MODEL:-gpt-6-sol}
-      - GUARD_TIMEOUT=120
-      # 检测服务不可用时放行(可用性优先)。合规优先则设 false。
-      - GUARD_FAIL_OPEN=true
       - LITELLM_MASTER_KEY=${LITELLM_MASTER_KEY:?LITELLM_MASTER_KEY 必须在 .env 里设置}
       # 独立的 litellm 库(与 open-webui 的库隔离),用于请求日志、
       # 花费统计、虚拟 key。启用后 /ui 的 Logs/Spend 页面才有数据。
@@ -103,8 +79,6 @@ services:
 
     volumes:
       - ./litellm/config.yaml:/app/config.yaml:ro
-      # 挂到 /app/ 根下,配置里按 content_guard.ContentGuard 引用
-      - ./litellm/guards/content_guard.py:/app/content_guard.py:ro
 
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -138,7 +112,7 @@ services:
       # 按 X-User-Id 给每个用户建独立 Linux 账户,sudo -u 执行 + home chmod 700
       - OPEN_TERMINAL_MULTI_USER=true
       # 关闭 0.15 起默认开启的 Browser / Desktop(AI 操作网页和图形桌面)。
-      # 原因:网页内容不经过 content-guard;Docker 镜像默认关闭 Chromium 沙箱
+      # 原因:网页内容不经过任何审查;Docker 镜像默认关闭 Chromium 沙箱
       # (OPEN_TERMINAL_BROWSER_NO_SANDBOX=true);Chrome 和桌面占内存。
       # 需要时删掉这两行,再重建 open-terminal 即可。
       - OPEN_TERMINAL_ENABLE_BROWSER=false
