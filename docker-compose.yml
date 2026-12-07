@@ -53,7 +53,7 @@ services:
   # ===================================================================
   litellm:
     # 正式 release(格式 vX.Y.Z)。勿用 main-latest:那是主分支构建,夹在两个稳定版之间
-    image: ghcr.io/berriai/litellm:v1.106.6
+    image: ghcr.io/berriai/litellm:v1.108.26
     container_name: litellm
     restart: unless-stopped
 
@@ -124,7 +124,7 @@ services:
   # ===================================================================
   open-terminal:
     # 正式 release,标签【不带 v】;latest 常指向未发布提交
-    image: ghcr.io/open-webui/open-terminal:0.16.1
+    image: ghcr.io/open-webui/open-terminal:0.18.9
     container_name: open-terminal
     restart: unless-stopped
 
@@ -173,7 +173,7 @@ services:
   # ===================================================================
   docling:
     # 正式 release(带 v);CPU 版,arm64 压缩约 2.1GB / 解压 4.8GB
-    image: quay.io/docling-project/docling-serve-cpu:v1.38.2
+    image: quay.io/docling-project/docling-serve-cpu:v1.41.0
     container_name: docling
     restart: unless-stopped
 
@@ -201,7 +201,7 @@ services:
   # Open WebUI
   # ===================================================================
   open-webui:
-    image: ghcr.io/open-webui/open-webui:${WEBUI_DOCKER_TAG:-v0.13.0}
+    image: ghcr.io/open-webui/open-webui:${WEBUI_DOCKER_TAG:-v0.13.5}
     container_name: open-webui
     restart: unless-stopped
 
@@ -224,9 +224,11 @@ services:
       # 否则 .env 里要维护两个必须相同的值,改一个漏一个就 401。
       - OPENAI_API_KEY=${LITELLM_MASTER_KEY:?LITELLM_MASTER_KEY 必须在 .env 里设置}
       # Open Terminal 连接,key 与 open-terminal 服务共用同一个 .env 变量(单一来源)。
-      # 这是 PersistentConfig:只在数据库【没有】terminal_server.connections 这一键时
+      # 这是 PersistentConfig:只在数据库【没有】machines.connections 这一键时
       # (首次启动 / 从零部署)由 seed_defaults 播种;之后以管理面板里的设置为准。
       # 想让这里的改动重新生效:删掉 openwebui 库 config 表中该行,再 up -d 重建。
+      # v0.13.5 起 Terminals 改名 Machines:新变量名是 MACHINE_CONNECTIONS,
+      # 旧名 TERMINAL_SERVER_CONNECTIONS 仍作为回退读取;库里的旧键升级时自动改名。
       - 'TERMINAL_SERVER_CONNECTIONS=[{"id":"open-terminal","name":"Open Terminal","url":"http://open-terminal:8000","auth_type":"bearer","key":"${OPEN_TERMINAL_API_KEY}","path":"/openapi.json","enabled":true}]'
 
     volumes:

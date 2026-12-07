@@ -55,11 +55,11 @@
 
 | 服务 | 镜像 | 端口 | 职责 |
 |---|---|---|---|
-| **open-webui** | `ghcr.io/open-webui/open-webui:v0.13.0` | `3000` | 聊天界面、用户认证、会话与知识库 |
-| **litellm** | `ghcr.io/berriai/litellm:v1.106.6` | `127.0.0.1:4000` | 内容审查、用户归属、请求日志、花费统计 |
-| **open-terminal** | `ghcr.io/open-webui/open-terminal:0.16.1` | `127.0.0.1:8000` | 多用户隔离的真实 Linux shell |
+| **open-webui** | `ghcr.io/open-webui/open-webui:v0.13.5` | `3000` | 聊天界面、用户认证、会话与知识库 |
+| **litellm** | `ghcr.io/berriai/litellm:v1.108.26` | `127.0.0.1:4000` | 内容审查、用户归属、请求日志、花费统计 |
+| **open-terminal** | `ghcr.io/open-webui/open-terminal:0.18.9` | `127.0.0.1:8000` | 多用户隔离的真实 Linux shell |
 | **postgres** | `pgvector/pgvector:0.8.7-pg17` | 仅内网 | 关系数据 + 向量数据 |
-| **docling** | `quay.io/docling-project/docling-serve-cpu:v1.38.2` | 仅内网 | 知识库文档提取：Word / Excel / PDF / PPT → Markdown，表格保留 |
+| **docling** | `quay.io/docling-project/docling-serve-cpu:v1.41.0` | 仅内网 | 知识库文档提取：Word / Excel / PDF / PPT → Markdown，表格保留 |
 
 五个服务处于同一 Docker 网络 `ai-net`，容器间用**服务名**互访（如 `http://litellm:4000`），不经过宿主机端口映射。
 
@@ -526,10 +526,12 @@ Open WebUI 通过 `TERMINAL_SERVER_CONNECTIONS`（JSON 列表）接入 Open Term
 | `path` | OpenAPI 规范路径，默认 `/openapi.json` |
 | `id` / `name` | 前端终端选择器里显示的标识 |
 
-**这是 PersistentConfig**（键 `terminal_server.connections`）：`seed_defaults` 只在数据库**没有**这个键时从环境变量播种；之后以管理面板为准，改 compose 不会覆盖。从零部署（空库）会自动连上。已有部署想让 compose 里的改动重新生效：
+> v0.13.5 起 Terminals 在界面里改名 **Machines**，新变量名是 `MACHINE_CONNECTIONS`；旧名 `TERMINAL_SERVER_CONNECTIONS` 仍作为回退读取，本项目暂沿用旧名。
+
+**这是 PersistentConfig**（键 `machines.connections`，v0.13.5 之前叫 `terminal_server.connections`，升级时自动改名）：`seed_defaults` 只在数据库**没有**这个键时从环境变量播种；之后以管理面板为准，改 compose 不会覆盖。从零部署（空库）会自动连上。已有部署想让 compose 里的改动重新生效：
 
 ```bash
-docker exec postgres psql -U openwebui -d openwebui -c "DELETE FROM config WHERE key='terminal_server.connections';"
+docker exec postgres psql -U openwebui -d openwebui -c "DELETE FROM config WHERE key='machines.connections';"
 ```
 
 ```bash
@@ -664,17 +666,17 @@ AND response::text LIKE '%内容安全策略拦截%'
 
 | 组件 | 标签示例 | 修改位置 | 最新 release |
 |---|---|---|---|
-| open-webui | `v0.13.0` | `.env` 的 `WEBUI_DOCKER_TAG` | github.com/open-webui/open-webui/releases |
-| litellm | `v1.106.6` | `docker-compose.yml` | github.com/BerriAI/litellm/releases（跳过 `-rc` / `-dev`） |
-| open-terminal | `0.16.1`（镜像标签**不带 v**；GitHub 标签从 0.14.1 起写作 `v0.14.1`） | `docker-compose.yml` | github.com/open-webui/open-terminal/releases |
+| open-webui | `v0.13.5` | `.env` 的 `WEBUI_DOCKER_TAG` | github.com/open-webui/open-webui/releases |
+| litellm | `v1.108.26` | `docker-compose.yml` | github.com/BerriAI/litellm/releases（跟 `1.108.x` LTS 线，release 名带 `(LTS)`；跳过 `-rc` / `-dev`） |
+| open-terminal | `0.18.9`（镜像标签**不带 v**；GitHub 标签从 0.14.1 起写作 `v0.14.1`） | `docker-compose.yml` | github.com/open-webui/open-terminal/releases |
 | pgvector | `0.8.7-pg17` | `docker-compose.yml` | github.com/pgvector/pgvector 的 CHANGELOG.md |
-| docling | `v1.38.2`（带 v） | `docker-compose.yml` | github.com/docling-project/docling-serve/releases |
-| cli-proxy-api（上游） | `v8.0.54` | `cliproxyapi/docker-compose.yml` | github.com/router-for-me/CLIProxyAPI/releases |
+| docling | `v1.41.0`（带 v） | `docker-compose.yml` | github.com/docling-project/docling-serve/releases |
+| cli-proxy-api（上游） | `v8.1.17` | `cliproxyapi/docker-compose.yml` | github.com/router-for-me/CLIProxyAPI/releases |
 
 改标签前先确认该镜像标签确实存在（只读，不下载）：
 
 ```bash
-docker buildx imagetools inspect ghcr.io/berriai/litellm:v1.106.6 --format '{{.Manifest.Digest}}'
+docker buildx imagetools inspect ghcr.io/berriai/litellm:v1.108.26 --format '{{.Manifest.Digest}}'
 ```
 
 **更新流程**
@@ -835,6 +837,8 @@ self.add_standard_logging_guardrail_information_to_request_data(...)
 
 ### 9.15 终端服务器的启动预取只在配了工具服务器时才跑
 
+> **v0.13.5 已修复**：启动预取改为 `set_machines`，不再依赖工具服务器，启动日志直接出现 `Initialized 1 terminal server(s)`。以下记录仅适用于 v0.13.4 及更早版本。
+
 **症状**：配好 `TERMINAL_SERVER_CONNECTIONS` 并重建后，open-webui 日志里没有 `Initialized N terminal server(s)`，open-terminal 也没收到 `/openapi.json` 请求，看起来像没连上。
 
 **原因**：`main.py` 里 `set_terminal_servers` 的启动预取被包在 `if len(tool_server.connections) > 0:` 之内——没有工具服务器时整块跳过，终端被"连坐"。这是上游的实现瑕疵。
@@ -884,6 +888,52 @@ docker exec open-terminal fc-match "仿宋_GB2312" family
 ```
 
 思源只有宋体、黑体两种风格，**仿宋和楷体会显示成宋体风格**——字形是正确的简体，只是没有原字体的笔意。
+
+### 9.19 联网搜索或网页抓取卡住好几分钟
+
+**症状**：AI 调用 `fetch_url` 或 `search_web` 后长时间没有动静。模型调用都已正常结束，CPU 也很闲，日志里没有报错。
+
+**原因**：
+
+1. 有些网站对这类请求既不返回内容也不报错，连接一直挂着。实测 `marketplace.nvidia.com` 就是这样。
+2. `WEB_LOADER_TIMEOUT` 留空时，抓取用 aiohttp 默认的 5 分钟超时。
+3. 一轮里的多个工具调用是**逐个执行**的，前面一个卡住，后面全部排队。
+
+**解决**：`.env` 里设 `WEB_LOADER_TIMEOUT=15`。实测不回应的网站 15.7 秒被切断，同一批 5 个网址依次抓完只要 17 秒。这是 PersistentConfig，已部署的环境要改数据库，再重建 open-webui：
+
+```bash
+docker exec postgres psql -U openwebui -d openwebui -c "UPDATE config SET value='\"15\"'::json WHERE key='web.loader.timeout';"
+```
+
+调 `AIOHTTP_CLIENT_TIMEOUT` 没用：网页抓取不走这个设置，它管的是模型请求。
+
+**排查方法**：看 SpendLogs 最后一条的 `response` 里模型要抓哪些网址，再看 open-webui 容器 `/proc/net/tcp` 里已建立的外部连接，把 IP 和这些网址的解析结果对上，就知道在等谁。测网站时要用 `get_web_loader` 走真实加载器：裸 aiohttp 请求的请求头不同，同一个网站的表现可能完全不一样。
+
+切断之后这些页面仍然抓不到，模型会改用其他来源。加载器也不跟随跳转，遇到 301 只能拿到跳转提示。
+
+### 9.20 切换 git 分支后，容器读不到挂载的配置文件
+
+**症状**：litellm 日志不断刷 `FileNotFoundError: '/app/config.yaml'`（实测每小时约 480 次）；`fc-match "仿宋_GB2312"` 落到 DejaVu Sans。容器里 `ls` 还能看到文件，时间是旧的，但读取失败。聊天和审查继续正常工作，因为配置和 guardrail 代码已经加载在内存里，问题很容易被忽略。
+
+**原因**：compose 里这 3 个是**单文件挂载**，绑定的是具体的文件，不是路径：
+
+- `litellm/config.yaml`
+- `litellm/guards/content_guard.py`
+- `open-terminal/fontconfig-local.conf`
+
+`git switch`、`git merge` 遇到内容不同的文件时会删除并重建，运行中的容器还绑着已删除的旧文件。用会替换文件的编辑器保存时也可能这样。
+
+**解决**：重启对应容器，启动时会重新挂载：
+
+```bash
+docker compose restart litellm open-terminal
+```
+
+切换分支、合并或拉取代码后，只要动过这 3 个文件，就重启一次。之后验证：
+
+```bash
+docker exec litellm sh -c 'cat /app/config.yaml > /dev/null && echo OK'
+```
 
 ---
 
