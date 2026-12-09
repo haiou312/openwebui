@@ -1,10 +1,20 @@
 name: ai-stack
 
+# =====================================================================
+# 公司内网服务器 —— Open WebUI + Open Terminal + PostgreSQL
+#
+# 唯一的对外出口是 LiteLLM(公司外联网,见 litellm/):
+#   模型请求  → ${LITELLM_BASE_URL}/v1
+#   文档解析  → ${LITELLM_BASE_URL}/docling  → DGX Spark 上的 Docling(见 docling/)
+# 内网不直连任何模型供应商或 Docling。
+# =====================================================================
+
 services:
   # ===================================================================
   # PostgreSQL + pgvector
   # 同时承载关系数据和向量数据:
   # Open WebUI 的 PGVECTOR_DB_URL 默认回落到 DATABASE_URL,共用一个库。
+  # LiteLLM 的库不在这里 —— 它跟着 LiteLLM 放在外联网(litellm/docker-compose.yml)。
   # ===================================================================
   postgres:
     # pgvector 正式 release + PG 大版本;升级 pgvector 后需在库内执行 ALTER EXTENSION vector UPDATE
@@ -23,9 +33,6 @@ services:
 
     volumes:
       - postgres-data:/var/lib/postgresql/data
-      # 首次初始化时创建 litellm 库。仅在数据卷为空时执行一次,
-      # 缺了它 litellm 会因为连不上自己的库而启动失败。
-      - ./postgres/init:/docker-entrypoint-initdb.d:ro
 
     networks:
       - ai-net
@@ -36,55 +43,6 @@ services:
       timeout: 5s
       retries: 10
       start_period: 30s
-
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
-
-  # ===================================================================
-  # LiteLLM —— 模型网关
-  # 夹在 Open WebUI 和 CLIProxyAPI 中间:统一模型列表、用户归属、请求日志、花费统计。
-  #
-  # 2026-12-07 起不启用任何 guardrail(内网部署):原先的 sensitive-data-mask
-  # 脱敏与 content-guard 审查已移除,恢复方法见 README"审查层已停用"一节。
-  # ===================================================================
-  litellm:
-    # 正式 release(格式 vX.Y.Z)。勿用 main-latest:那是主分支构建,夹在两个稳定版之间
-    image: ghcr.io/berriai/litellm:v1.108.26
-    container_name: litellm
-    restart: unless-stopped
-
-    depends_on:
-      postgres:
-        condition: service_healthy
-
-    command: ["--config", "/app/config.yaml", "--port", "4000"]
-
-    environment:
-      # 上游 API。本栈不含模型供应商 —— 任何 OpenAI 兼容端点均可。
-      # config.yaml 里的 os.environ/UPSTREAM_* 也从这两个变量取值。
-      - UPSTREAM_API_BASE=${UPSTREAM_API_BASE:?UPSTREAM_API_BASE 必须在 .env 里设置}
-      - UPSTREAM_API_KEY=${UPSTREAM_API_KEY:?UPSTREAM_API_KEY 必须在 .env 里设置}
-      - LITELLM_MASTER_KEY=${LITELLM_MASTER_KEY:?LITELLM_MASTER_KEY 必须在 .env 里设置}
-      # 独立的 litellm 库(与 open-webui 的库隔离),用于请求日志、
-      # 花费统计、虚拟 key。启用后 /ui 的 Logs/Spend 页面才有数据。
-      - DATABASE_URL=postgresql://${POSTGRES_USER:-openwebui}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD 必须在 .env 里设置}@postgres:5432/litellm
-      # 允许在 UI 里增删模型并存库(否则模型只读取自 config.yaml)
-      - STORE_MODEL_IN_DB=true
-
-    ports:
-      - "127.0.0.1:${LITELLM_PORT:-4000}:4000"
-
-    volumes:
-      - ./litellm/config.yaml:/app/config.yaml:ro
-
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-
-    networks:
-      - ai-net
 
     logging:
       driver: json-file
@@ -139,39 +97,6 @@ services:
         max-file: "3"
 
   # ===================================================================
-  # Docling —— 知识库文档内容提取
-  # Word / Excel / PDF / PPT → Markdown,表格保留为 Markdown 表格;
-  # 扫描件用镜像内置的 RapidOCR(中英文)识别并还原表格结构。
-  # Open WebUI 内置提取器会把表格拍平(Word 拆成单元格、Excel 挤成一行),
-  # 所以知识库的提取交给它。open-webui 经 http://docling:5001 访问。
-  # ===================================================================
-  docling:
-    # 正式 release(带 v);CPU 版,arm64 压缩约 2.1GB / 解压 4.8GB
-    image: quay.io/docling-project/docling-serve-cpu:v1.41.0
-    container_name: docling
-    restart: unless-stopped
-
-    # 只在 ai-net 内暴露,不发布到宿主机
-    expose:
-      - "5001"
-
-    networks:
-      - ai-net
-
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5001/health', timeout=5)"]
-      interval: 30s
-      timeout: 10s
-      retries: 5
-      start_period: 60s
-
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
-
-  # ===================================================================
   # Open WebUI
   # ===================================================================
   open-webui:
@@ -193,14 +118,21 @@ services:
       - .env
 
     environment:
-      # 访问 LiteLLM 用的凭据就是 LiteLLM 的 master key。
-      # 在这里显式覆盖 env_file,让它只有一个来源 ——
-      # 否则 .env 里要维护两个必须相同的值,改一个漏一个就 401。
-      - OPENAI_API_KEY=${LITELLM_MASTER_KEY:?LITELLM_MASTER_KEY 必须在 .env 里设置}
+      # 唯一的对外出口:LiteLLM。一个地址、一个 key,模型和 Docling 都经它转发。
+      # 在这里由 LITELLM_BASE_URL / LITELLM_API_KEY 拼出,覆盖 env_file,只有一个来源。
+      #
+      # 这四项都是 PersistentConfig:只在数据库【没有】对应键时
+      # (openai.api_base_urls / openai.api_keys / rag.docling_server_url / rag.docling_api_key)
+      # 由 seed_defaults 播种;之后以管理面板为准。想让这里的改动重新生效:
+      # 删掉 openwebui 库 config 表中这几行,再 up -d 重建(见 README 6.7)。
+      - OPENAI_API_BASE_URL=${LITELLM_BASE_URL:?LITELLM_BASE_URL 必须在 .env 里设置}/v1
+      - OPENAI_API_KEY=${LITELLM_API_KEY:?LITELLM_API_KEY 必须在 .env 里设置}
+      # Docling 经 LiteLLM 的 /docling 透传。Open WebUI 把 key 放在 X-Api-Key 头里发,
+      # LiteLLM 认这个头,所以这里填的也是 LiteLLM key。
+      - DOCLING_SERVER_URL=${LITELLM_BASE_URL}/docling
+      - DOCLING_API_KEY=${LITELLM_API_KEY}
       # Open Terminal 连接,key 与 open-terminal 服务共用同一个 .env 变量(单一来源)。
-      # 这是 PersistentConfig:只在数据库【没有】machines.connections 这一键时
-      # (首次启动 / 从零部署)由 seed_defaults 播种;之后以管理面板里的设置为准。
-      # 想让这里的改动重新生效:删掉 openwebui 库 config 表中该行,再 up -d 重建。
+      # 同样是 PersistentConfig(库里的键是 machines.connections)。
       # v0.13.5 起 Terminals 改名 Machines:新变量名是 MACHINE_CONNECTIONS,
       # 旧名 TERMINAL_SERVER_CONNECTIONS 仍作为回退读取;库里的旧键升级时自动改名。
       - 'TERMINAL_SERVER_CONNECTIONS=[{"id":"open-terminal","name":"Open Terminal","url":"http://open-terminal:8000","auth_type":"bearer","key":"${OPEN_TERMINAL_API_KEY}","path":"/openapi.json","enabled":true}]'
@@ -208,6 +140,11 @@ services:
     volumes:
       # 数据库、上传文件、向量库、头像等全部持久化在这个卷里
       - open-webui-data:/app/backend/data
+
+    extra_hosts:
+      # 本地测试时 LiteLLM 在宿主机上(LITELLM_BASE_URL=http://host.docker.internal:4000);
+      # macOS 由 Docker Desktop 解析,Linux 需要这一行。生产填外联网地址,用不到它。
+      - "host.docker.internal:host-gateway"
 
     networks:
       - ai-net
@@ -227,9 +164,8 @@ services:
         max-size: "10m"
         max-file: "3"
 
-# 两个服务共处的内部网络。
-# 在这个网络里可以直接用服务名当主机名互访:
-#   open-webui  →  http://cli-proxy-api:8317/v1
+# 内网三个服务共处的网络,可以直接用服务名互访:
+#   open-webui → http://open-terminal:8000、postgres:5432
 networks:
   ai-net:
     name: ai-net

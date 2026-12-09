@@ -1,0 +1,115 @@
+name: docling
+
+# =====================================================================
+# 公司外联网 —— DGX Spark 上的 Docling(知识库文档内容提取)
+#
+# Word / Excel / PDF / PPT / ODF → Markdown,表格保留为 Markdown 表格;
+# 扫描件用镜像内置的 RapidOCR(中英文)识别并还原表格结构。
+# Docling 不支持 OFD:前面放一个 docling-gateway,OFD 先转成 PDF 再交给 Docling。
+#
+#   LiteLLM /docling/* ──→ docling-gateway(:5001,对外) ──→ docling(只在 docling-net 内)
+#
+# Open WebUI 不直连这里,只经 LiteLLM 转发。
+#
+#   DGX Spark(本文件默认就是 Spark 配置:CUDA 镜像 + GPU):
+#     cd docling && cp .env.example .env && docker compose up -d --build
+#   本地测试(Mac,没有 NVIDIA GPU):本地的 .env 里加一行
+#     COMPOSE_FILE=docker-compose.yml:docker-compose.cpu.yml
+#   叠加 CPU 配置,其余命令完全一样。
+# =====================================================================
+
+services:
+  # ===================================================================
+  # docling-gateway —— OFD 转 PDF + 原样转发
+  # 代码在 ./gateway(app.py、ofd2pdf.py),转换用 easyofd,字体用文泉驿正黑。
+  # ===================================================================
+  docling-gateway:
+    build: ./gateway
+    image: docling-gateway:1.0.0
+    container_name: docling-gateway
+    restart: unless-stopped
+
+    depends_on:
+      docling:
+        condition: service_healthy
+
+    environment:
+      - DOCLING_UPSTREAM=http://docling:5001
+      # 与 Docling 同一个 key:网关先校验,未授权的请求不会触发转换
+      - DOCLING_API_KEY=${DOCLING_API_KEY:?DOCLING_API_KEY 必须在 docling/.env 里设置}
+      # 单个 OFD 的转换超时(秒),超时杀掉转换进程并返回 422
+      - OFD_CONVERT_TIMEOUT=${OFD_CONVERT_TIMEOUT:-120}
+      # 同时进行的 OFD 转换数
+      - OFD_MAX_PARALLEL=${OFD_MAX_PARALLEL:-2}
+
+    ports:
+      # 占用原来 Docling 的端口,LiteLLM 的 DOCLING_URL 不用改。
+      # 本地测试只绑 127.0.0.1,LiteLLM 经 host.docker.internal 访问。
+      # 生产改 DOCLING_BIND_ADDR=0.0.0.0,并用防火墙只放行 LiteLLM 服务器。
+      - "${DOCLING_BIND_ADDR:-127.0.0.1}:${DOCLING_PORT:-5001}:5001"
+
+    networks:
+      - docling-net
+
+    healthcheck:
+      # /health 由网关转发给 Docling:网关和 Docling 任何一个不通都会失败
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5001/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ===================================================================
+  # Docling
+  # ===================================================================
+  docling:
+    # 正式 release(带 v)。DGX Spark 是 ARM64(Grace)+ Blackwell GPU、CUDA 13:用 cu130 镜像,
+    # v1.41.0 发布了 linux/arm64。本地 Mac 由 docker-compose.cpu.yml 换回 CPU 镜像。
+    image: quay.io/docling-project/docling-serve-cu130:v1.41.0
+    container_name: docling
+    restart: unless-stopped
+
+    environment:
+      # 除 /health 外所有接口都要求 X-Api-Key 头(网关原样带过来)
+      - DOCLING_SERVE_API_KEY=${DOCLING_API_KEY:?DOCLING_API_KEY 必须在 docling/.env 里设置}
+
+    # 把 Spark 的 GPU 给 Docling,等同 docker run --gpus all。
+    # 前提:NVIDIA Container Toolkit(DGX OS 自带)。Docling 检测到 CUDA 会自动用 GPU。
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+    # 不发布端口:只有 docling-net 里的网关能连
+    expose:
+      - "5001"
+
+    networks:
+      - docling-net
+
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5001/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  docling-net:
+    name: docling-net
+    driver: bridge

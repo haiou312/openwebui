@@ -1,0 +1,14 @@
+# =====================================================================
+# 本地测试用的叠加配置(Mac 等没有 NVIDIA GPU 的机器)。DGX Spark 上不用。
+#
+# 换回 CPU 镜像、去掉 GPU 分配。不想每次写 -f,就在本地的 docling/.env 里加:
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.cpu.yml
+# 之后 docker compose up / ps / logs 等命令和 Spark 上完全一样。
+# =====================================================================
+
+services:
+  docling:
+    # 与 docker-compose.yml 的 cu130 镜像同版本;arm64 压缩约 2.1GB / 解压 4.8GB
+    image: quay.io/docling-project/docling-serve-cpu:v1.41.0
+    # 去掉 docker-compose.yml 里的 GPU 分配,否则没有 NVIDIA 驱动的机器起不来
+    deploy: !reset {}

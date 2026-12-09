@@ -82,7 +82,7 @@ general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
   # 把每条请求的输入消息和回复记进 SpendLogs,
   # UI 的 Logs 页面才能看到"用户说了什么"。
-  # 注意:这会把对话原文存进数据库(仅本机 litellm 库)。
+  # 注意:这会把对话原文存进数据库(LiteLLM 服务器自己的 litellm 库,在外联网)。
   store_prompts_in_spend_logs: true
   # 从 Open WebUI 转发的头里解析用户身份。在鉴权阶段生效,
   # 比在 guardrail hook 里改 data["user"] 早 —— 后者太晚,
@@ -99,3 +99,22 @@ general_settings:
       litellm_user_role: "customer"
     - header_name: "X-OpenWebUI-User-Id"
       litellm_user_role: "internal_user"
+
+  # Docling 文档解析经 LiteLLM 透传:Open WebUI 只认 LiteLLM 一个地址。
+  #   Open WebUI 的 DOCLING_SERVER_URL = <LiteLLM 地址>/docling
+  #   /docling/v1/convert/file/async → <DOCLING_URL>/v1/convert/file/async(子路径原样转发)
+  # 鉴权两段:
+  #   入站:auth: true,要求带 LiteLLM key。Open WebUI 把 DOCLING_API_KEY 放在
+  #         X-Api-Key 头里发,LiteLLM 认这个头,所以那边填 LiteLLM key 即可。
+  #   出站:forward_headers 默认关闭,入站的 LiteLLM key 不会转给 Docling;
+  #         这里换成 Docling 自己的 key。
+  # 文件上传(multipart)里重复的表单字段(to_formats=md、to_formats=json)会全部保留。
+  pass_through_endpoints:
+    - path: "/docling"
+      target: os.environ/DOCLING_URL
+      include_subpath: true
+      auth: true
+      headers:
+        X-Api-Key: os.environ/DOCLING_API_KEY
+      # 大文件上传与长轮询留足时间(秒)
+      timeout: 600

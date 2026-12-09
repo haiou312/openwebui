@@ -1,6 +1,6 @@
 # AI Stack — 带用户级可观测性的自托管 AI 工作台
 
-一套 Docker Compose 编排的私有 AI 服务栈：**Open WebUI** 做前端，**LiteLLM** 做模型网关，**Open Terminal** 给 agent 提供真实 shell，**PostgreSQL + pgvector** 统一承载关系数据与向量数据。
+一套 Docker Compose 编排的私有 AI 服务栈，按网络边界分三处部署：公司内网放 **Open WebUI**（前端）、**Open Terminal**（给 agent 的真实 shell）和 **PostgreSQL + pgvector**；外联网放 **LiteLLM**（模型网关，内网唯一的对外出口）和 DGX Spark 上的 **Docling**（知识库文档提取，前置一个把 OFD 转成 PDF 的网关）。
 
 模型由**外部上游**提供——本栈只要求一个 OpenAI 兼容端点，可以是 OpenAI 官方、Azure、自建 vLLM，或任何兼容代理。上游不由本项目编排。
 
@@ -8,7 +8,7 @@
 
 > **审查层已停用（2026-12-07）**：本栈部署在内网，LiteLLM 不再启用任何 guardrail——`sensitive-data-mask`（正则脱敏）和 `content-guard`（审查模型判定）都已移除，请求原样发往上游，每条消息省去约 1.7 秒（中位数）的审查耗时。下文 2.2–2.6、6.4 的 guardrails 段、6.6、7.2、7.4、9.3、9.9、9.12–9.14 描述的是停用前的审查层，保留作参考。
 >
-> 恢复方法：从提交 `71cd114` 取回 `litellm/config.yaml` 的 `guardrails:` 段和 `litellm/guards/content_guard.py`，把 compose 里 litellm 的 `GUARD_*` 环境变量与 `content_guard.py` 挂载加回去，`.env` 补上 `GUARD_*` 三项，再 `docker compose up -d --force-recreate litellm`。取回文件：
+> 恢复方法：从提交 `71cd114` 取回 `litellm/config.yaml` 的 `guardrails:` 段和 `litellm/guards/content_guard.py`，把 `litellm/docker-compose.yml` 里 litellm 的 `GUARD_*` 环境变量与 `content_guard.py` 挂载（`./guards/content_guard.py:/app/content_guard.py:ro`）加回去，`litellm/.env` 补上 `GUARD_*` 三项，再在 `litellm/` 下 `docker compose up -d --force-recreate litellm`。取回文件：
 >
 > ```bash
 > mkdir -p litellm/guards && git show 71cd114:litellm/guards/content_guard.py > litellm/guards/content_guard.py
@@ -33,54 +33,72 @@
 
 ## 1. 系统架构
 
-### 流量路径
+### 部署拓扑
 
 ```
-                    浏览器
-                      │
-┌─────────────────────┼──────────────────────────────── 本栈边界 ──┐
-│                     ▼                                            │
-│  Open WebUI  :3000            前端 + 用户体系 + 会话存储          │
-│    │  注入 X-OpenWebUI-User-* 请求头                             │
-│    ▼                                                             │
-│  LiteLLM     :4000            网关：用户归属 + 日志 + 花费统计    │
-│    │  └─ 不做审查与脱敏，请求原样发往上游                        │
-│                                                                  │
-│  Open Terminal :8000          agent 的行动层（shell / 文件）      │
-│  Docling       :5001（内网）   知识库文档提取（表格 → Markdown）  │
-│  PostgreSQL    :5432（内网）   openwebui 库 + litellm 库          │
-└────────────────────┬─────────────────────────────────────────────┘
-                     │  UPSTREAM_API_BASE（.env 配置）
-                     ▼
-              上游 API（外部依赖）
-        OpenAI / Azure / vLLM / 兼容代理
+┌──────────── 公司内网服务器 ─────────────┐
+│  Open WebUI ─┬─ Open Terminal           │
+│              └─ PostgreSQL（openwebui 库）│
+└──────┼──────────────────────────────────┘
+       │ 唯一出口：LiteLLM :4000（一个地址、一个 key）
+┌──────▼──────────────── 公司外联网 ───────────────────────┐
+│  LiteLLM 服务器                                          │
+│    LiteLLM ── PostgreSQL（litellm 库：日志、花费、key）  │
+│      ├─ /v1/*       模型请求 ─────────────────┐          │
+│      └─ /docling/*  文档解析 ──→ DGX Spark：Docling      │
+└───────────────────────────────────────────────┼──────────┘
+                                                ▼
+                         CLIProxyAPI / 外部大模型（公司外部）
 ```
 
-**边界之外的一切都不由本项目编排。** LiteLLM 只认一个 OpenAI 兼容端点，换供应商改 `.env` 即可，无需动任何服务定义。
+每个部署单元在仓库里一个目录，各自一份 compose 和 `.env`，互不依赖：
 
-### 本栈服务（由 docker-compose 编排）
-
-| 服务 | 镜像 | 端口 | 职责 |
+| 位置 | 目录 | 服务 | 镜像 |
 |---|---|---|---|
-| **open-webui** | `ghcr.io/open-webui/open-webui:v0.13.5` | `3000` | 聊天界面、用户认证、会话与知识库 |
-| **litellm** | `ghcr.io/berriai/litellm:v1.108.26` | `127.0.0.1:4000` | 用户归属、请求日志、花费统计 |
-| **open-terminal** | `ghcr.io/open-webui/open-terminal:0.18.9` | `127.0.0.1:8000` | 多用户隔离的真实 Linux shell |
-| **postgres** | `pgvector/pgvector:0.8.7-pg17` | 仅内网 | 关系数据 + 向量数据 |
-| **docling** | `quay.io/docling-project/docling-serve-cpu:v1.41.0` | 仅内网 | 知识库文档提取：Word / Excel / PDF / PPT → Markdown，表格保留 |
+| 公司内网服务器 | 仓库根目录 | open-webui | `ghcr.io/open-webui/open-webui:v0.13.5` |
+| | | open-terminal | `ghcr.io/open-webui/open-terminal:0.18.9` |
+| | | postgres | `pgvector/pgvector:0.8.7-pg17` |
+| 外联网 · LiteLLM 服务器 | `litellm/` | litellm | `ghcr.io/berriai/litellm:v1.108.26` |
+| | | litellm-postgres | `pgvector/pgvector:0.8.7-pg17` |
+| 外联网 · DGX Spark | `docling/` | docling-gateway | `docling-gateway:1.0.0`（本地构建，`docling/gateway/`） |
+| | | docling | `quay.io/docling-project/docling-serve-cu130:v1.41.0`（GPU；本地 Mac 用 `docling-serve-cpu:v1.41.0`） |
+| 公司外部 | `cliproxyapi/`（仅本地模拟） | cli-proxy-api | `eceasy/cli-proxy-api:v8.1.17` |
 
-五个服务处于同一 Docker 网络 `ai-net`，容器间用**服务名**互访（如 `http://litellm:4000`），不经过宿主机端口映射。
-
-### 外部依赖（自行准备）
-
-| | 要求 |
+| 服务 | 职责 |
 |---|---|
-| **上游 API** | 任一 OpenAI 兼容端点，提供 `/v1/chat/completions` 与 `/v1/models` |
-| **配置位置** | `.env` 的 `UPSTREAM_API_BASE` 与 `UPSTREAM_API_KEY` |
-| **额外要求** | 需提供一个轻量模型供审查使用，见 `GUARD_MODEL` |
+| **open-webui** | 聊天界面、用户认证、会话与知识库；向 LiteLLM 注入 `X-OpenWebUI-User-*` 请求头 |
+| **open-terminal** | 多用户隔离的真实 Linux shell（agent 的行动层） |
+| **postgres** | Open WebUI 的关系数据 + 向量数据 |
+| **litellm** | 统一模型列表、用户归属、请求日志、花费统计；透传 Docling。不做审查与脱敏 |
+| **litellm-postgres** | LiteLLM 的请求日志（含对话原文）、花费、虚拟 key |
+| **docling-gateway** | Docling 的唯一入口（占 5001 端口）：OFD 先转成 PDF 再交给 Docling，其它请求原样转发；校验 `X-Api-Key` |
+| **docling** | 知识库文档提取：Word / Excel / PPT / PDF / ODF（odt、ods、odp）→ Markdown，表格保留。只在 `docling-net` 内部可达 |
 
-> 上游**不写进本 compose、不接入 `ai-net`**。LiteLLM 通过网络地址访问它，与访问 OpenRouter 在架构上完全同构——没有任何内网特权。
->
-> 开发时若用本机容器充当上游，它照样是外部服务：独立启停，通过宿主机地址访问（`http://host.docker.internal:<端口>/v1`）。这样 `docker compose down`、`up -d --remove-orphans` 怎么折腾本栈都波及不到它，反之亦然。
+### 网络访问方向
+
+| 从 | 到 | 端口 | 用途 |
+|---|---|---|---|
+| 浏览器 | 内网 Open WebUI | 3000 | 聊天界面 |
+| 内网 Open WebUI | 外联网 LiteLLM | 4000 | 模型请求 `/v1/*`、文档解析 `/docling/*` |
+| 外联网 LiteLLM | DGX Spark docling-gateway | 5001 | 文档解析（网关再转给同机的 Docling） |
+| 外联网 LiteLLM | 外部模型服务 | 视上游而定 | 模型请求 |
+
+外联网**不需要反向连进内网**：LiteLLM 的库跟着 LiteLLM 放在外联网，Open WebUI 的库留在内网。
+
+### 本地测试环境
+
+本地（一台 Mac）按同样的边界拆成 4 个互不感知的 compose 项目，彼此只通过 `host.docker.internal` 访问，模拟跨机器：
+
+| compose 项目 | 目录 | 宿主机端口 | 谁来访问 |
+|---|---|---|---|
+| `ai-stack` | 根目录 | `0.0.0.0:3000`、`127.0.0.1:8000` | 浏览器 |
+| `litellm` | `litellm/` | `127.0.0.1:4000` | open-webui 经 `http://host.docker.internal:4000` |
+| `docling` | `docling/` | `127.0.0.1:5001`（docling-gateway） | litellm 经 `http://host.docker.internal:5001` |
+| `cliproxyapi` | `cliproxyapi/` | `127.0.0.1:8317` | litellm 经 `http://host.docker.internal:8317/v1` |
+
+生产上只需把这几个地址换成真实的服务器地址——内网 `.env` 的 `LITELLM_BASE_URL`、`litellm/.env` 的 `DOCLING_URL` 与 `UPSTREAM_API_BASE`，服务定义不用改。
+
+> 上游**不写进任何 compose、不接入任何内部网络**。LiteLLM 通过网络地址访问它，与访问 OpenRouter 在架构上完全同构。本地用 CLIProxyAPI 模拟时它照样是外部服务：独立启停，`docker compose down`、`up -d --remove-orphans` 怎么折腾其它项目都波及不到它。
 
 ---
 
@@ -88,11 +106,15 @@
 
 这一节解释每个"看起来可以更简单"的地方为什么没那么做。
 
-### 2.1 为什么 Open WebUI 不直连上游
+### 2.1 为什么 Open WebUI 只连 LiteLLM
 
-如果 Open WebUI 直接指向上游 API，内容审查就无从插入。让它只认识 LiteLLM 一个 `base_url`，用户侧**绕不过审查层**。
+Open WebUI 只认识 LiteLLM 一个地址、一个 key，模型和 Docling 都经它转发：
 
-代价是多一跳，实测增加约 2 秒（审查耗时），换来的是所有流量强制过审。
+1. **出口只有一个**——内网服务器只需放行到 LiteLLM 4000 端口这一条；模型供应商和 DGX Spark 的地址、密钥都不进内网
+2. **日志与用户归属完整**——所有模型请求都经过 LiteLLM，按 `X-OpenWebUI-User-*` 请求头归到具体用户
+3. **换供应商不动内网**——上游和 Docling 的地址都在外联网的 `litellm/.env` 里
+
+代价是多一跳。审查层停用后，这一跳只做转发，几乎不增加耗时。
 
 ### 2.2 为什么用 LiteLLM 做审查层
 
@@ -158,9 +180,7 @@
 
 Open WebUI 的 `PGVECTOR_DB_URL` 未设置时会自动回落到 `DATABASE_URL`，所以不必单独配置。`pgvector/pgvector` 镜像自带扩展。
 
-LiteLLM 用**独立的 `litellm` 库**（同一个 Postgres 实例），与 Open WebUI 的数据隔离。
-
-> `litellm` 库由 `postgres/init/01-create-litellm-db.sql` 在**首次初始化**时创建。Postgres 官方镜像只按 `POSTGRES_DB` 建一个库，第二个库必须显式创建——缺了它 LiteLLM 会因连不上自己的库而启动失败。
+LiteLLM 的库**不在这里**：它跟着 LiteLLM 放在外联网（`litellm/docker-compose.yml` 里的 `litellm-postgres`），外联网就不需要反向连进内网的数据库。
 
 ### 2.10 为什么上游不写进 docker-compose
 
@@ -169,7 +189,7 @@ LiteLLM 用**独立的 `litellm` 库**（同一个 Postgres 实例），与 Open
 1. **误导使用者**——别人拿到项目想接自己的 OpenAI key，却发现部署步骤里有一堆与他无关的供应商配置
 2. **绑死架构**——换供应商变成改编排文件，而不是改一行配置
 
-现在的做法是把上游地址收敛成 `.env` 里的两个变量，`litellm/config.yaml` 通过 `os.environ/UPSTREAM_*` 读取。**换供应商不需要动任何服务定义。**
+现在的做法是把上游地址收敛成 `litellm/.env` 里的两个变量，`litellm/config.yaml` 通过 `os.environ/UPSTREAM_*` 读取。**换供应商不需要动任何服务定义。**
 
 ### 2.11 为什么知识库的文档提取交给 Docling
 
@@ -184,7 +204,45 @@ Open WebUI 内置的提取器能把文字取出来，但**表格的行列结构�
 
 Docling 还会把文档标题转成 `#` / `##` 层级、保留超链接，每份文档 2–4 秒（CPU）。代价是一个约 4.8GB（解压后）的镜像和约 1.5GB 的常驻内存。
 
+格式上，除了 Word / Excel / PowerPoint / PDF，Docling 也直接支持 ODF（`odt` / `ods` / `odp`，实测表格同样保留成 Markdown 表格）；不支持 `.odg`（绘图）和 `.odf`（公式）。国内常见的 OFD 版式文件它不认识，由前置网关转成 PDF 后再提取（见 2.13）。
+
 > 表格**计算**（求和、排名、对比）仍然不适合走知识库——检索每次只交给模型 3 个片段。这类需求让模型在 Open Terminal 里用 Python 读原文件计算。知识库负责的是"在文档里找到相关内容"。
+
+### 2.12 为什么 Docling 也经 LiteLLM 转发
+
+Docling 跑在外联网的 DGX Spark 上。让 Open WebUI 直连它，内网就要多开一个出口、多管一个密钥。LiteLLM 的**透传端点**（`pass_through_endpoints`）可以把 `/docling/*` 原样转给 Docling，Open WebUI 的 Docling 地址写成 `<LiteLLM 地址>/docling` 就够了。
+
+以下细节都在 LiteLLM v1.108.26 上实测过：
+
+- **鉴权两段**：入站要求 LiteLLM key（`auth: true`；这个版本起免费，之前是企业版功能）；出站换成 Docling 自己的 key。Open WebUI 把 Docling key 放在 `X-Api-Key` 头里发，LiteLLM 认这个头，所以 Open WebUI 那边直接填 LiteLLM key。
+- **文件上传原样转发**：multipart 里重复的表单字段（`to_formats=md`、`to_formats=json`）全部保留——少了 `md`，Open WebUI 会拿到空文档。
+- **异步流程走得通**：提交 `/v1/convert/file/async` → 轮询 `/v1/status/poll/{id}` → 取 `/v1/result/{id}`，靠 `include_subpath: true` 原样转发子路径。
+- **不记文档内容**：透传请求在 SpendLogs 里只留一条 `call_type=pass_through_endpoint` 的记录，不含文件内容，也没有用户归属。
+
+### 2.13 为什么在 Docling 前面加一层 OFD 转换网关
+
+OFD 是国标 GB/T 33190 的版式文档格式，数电发票、电子证照、公文常用。Docling（v1.41.0，主分支也一样）不支持 OFD，直接上传会得到 `500 Internal processing error.`，用户看不出原因。
+
+做法：`docling/gateway/` 是一个很小的 FastAPI 服务，占用原来 Docling 的 5001 端口，Docling 本身退到 `docling-net` 内部。上传的文件是 OFD 时，网关用 [easyofd](https://github.com/renoyuan/easyofd) 转成 PDF、改名 `.pdf`，再交给 Docling；其它请求（包括异步轮询、取结果）原样流式转发。LiteLLM 和 Open WebUI 都无感知，配置不用改。
+
+- **识别 OFD 不能靠 MIME**：Open WebUI 发过来的类型是 `application/octet-stream`。网关看扩展名（`.ofd` / `.ofdx`），或者 zip 包里有没有 `OFD.xml`
+- **中文字体**：easyofd 把字体名写死成"宋体"，只有找到 Windows 的 `simsun.ttc` 才注册，Linux 上回退 Helvetica，中文全部丢失。网关把文泉驿正黑注册到宋体、黑体、楷体、仿宋等名字下。用的是它的等宽子字体 Zen Hei Mono（半角 ASCII）：用比例字体时，Docling 会提取出 `4197. 17` 这种数字中间多空格的文本
+- **容错重试**：easyofd 遇到缺 `ID` 属性的对象（`KeyError`）或不完整的签名文件（`AssertionError`）会直接崩。网关依次尝试"原样 → 补 ID → 补 ID 并去掉签名"。去签名只会丢掉电子印章图案，文字不受影响
+- **隔离**：每个文件在独立子进程和独立临时目录里转换（easyofd 会往当前目录写临时文件、往 stdout 打印），超时（`OFD_CONVERT_TIMEOUT`，默认 120 秒）就杀掉，并发上限 `OFD_MAX_PARALLEL`（默认 2）
+- **失败可见**：转换失败返回 `422` 和具体原因，Open WebUI 上传时会直接显示
+
+实测（ofdrw 项目的 5 个样例，经 Open WebUI → LiteLLM → 网关 → Docling 全链路，CPU）：
+
+| 样例 | 结果 | 耗时 |
+|---|---|---|
+| 数电发票 | 金额 `4197.17`、`¥4449.00`、`肆仟肆佰肆拾玖圆整` 等全部正确 | 3.3 秒 |
+| 不动产权证明 | 表格完整（签名不完整，去签名后成功） | 5.1 秒 |
+| 发票示例 | 文字齐全（缺 ID，补 ID 后成功）；合并单元格在表格里重复出现 | 4.8 秒 |
+| 文章页（拿来主义） | 正文完整 | 2.8 秒 |
+| 文字横向（合成测试页） | 大字号、稀疏排列的"二三四"被 Docling 的版面模型当成图片，只剩 `<!-- image -->`；PDF 里文字是在的 | — |
+| 损坏的文件 | `422`，Open WebUI 显示"OFD 转 PDF 失败：…" | — |
+
+> **许可证**：easyofd 本身是 Apache-2.0，但它依赖的 PyMuPDF 是 **AGPL-3.0**（或付费商业许可）。网关只在公司内部使用时一般没问题；如果要把网关镜像分发出去，或通过网络向公司外部提供这个服务，先找法务确认。
 
 ---
 
@@ -192,23 +250,33 @@ Docling 还会把文档标题转成 `#` / `##` 层级、保留超链接，每份
 
 ```
 .
-├── docker-compose.yml          编排入口：5 个服务 + 1 网络 + 3 数据卷
-├── .env                        真实配置与密钥（已被 .gitignore 排除）
-├── .env.example                配置模板，新部署从这里开始
+├── docker-compose.yml          内网服务器：open-webui + open-terminal + postgres
+├── .env                        内网的真实配置与密钥（已被 .gitignore 排除）
+├── .env.example                内网配置模板
 ├── .gitignore                  排除密钥与凭据
 ├── README.md                   本文件
-│
-├── litellm/
-│   └── config.yaml             模型列表、用户映射、日志策略
-│
-├── postgres/
-│   └── init/
-│       └── 01-create-litellm-db.sql   首次初始化时创建 litellm 库
 │
 ├── open-terminal/
 │   └── fontconfig-local.conf   中文字体映射（Windows 字体名 → 思源简体）
 │
-└── cliproxyapi/                独立部署的上游示例（不属于本栈）
+├── litellm/                    外联网 · LiteLLM 服务器
+│   ├── docker-compose.yml      litellm + litellm-postgres
+│   ├── config.yaml             模型列表、用户映射、日志策略、Docling 透传
+│   ├── .env                    真实配置与密钥（已排除）
+│   └── .env.example            配置模板
+│
+├── docling/                    外联网 · DGX Spark
+│   ├── docker-compose.yml      DGX Spark 配置：docling-gateway（对外 5001）+ docling（CUDA 镜像 + GPU，仅内部网络）
+│   ├── docker-compose.cpu.yml  本地测试叠加：docling 换 CPU 镜像、去掉 GPU（Spark 上不用）
+│   ├── gateway/                OFD → PDF 转换网关（本地构建）
+│   │   ├── app.py              转发全部请求，拦截 OFD 上传
+│   │   ├── ofd2pdf.py          单个文件的转换（在子进程里跑 easyofd）
+│   │   ├── requirements.txt    依赖，全部钉版本
+│   │   └── Dockerfile          python:3.12.16-slim + 文泉驿正黑
+│   ├── .env                    真实配置与密钥（已排除）
+│   └── .env.example            配置模板
+│
+└── cliproxyapi/                公司外部的上游，本地测试时用来模拟外部大模型
     ├── docker-compose.yml      独立 compose，独立网络，独立生命周期
     ├── config.yaml             上游自身配置
     ├── auths/                  OAuth 凭据（敏感，勿提交版本库）
@@ -217,137 +285,139 @@ Docling 还会把文档标题转成 `#` / `##` 层级、保留超链接，每份
 
 ### 数据卷
 
-| 卷名 | 挂载点 | 内容 |
-|---|---|---|
-| `open-webui-data` | `/app/backend/data` | 会话、上传文件、头像 |
-| `open-terminal-home` | `/home` | 各用户的 Linux 家目录 |
-| `postgres-data` | `/var/lib/postgresql/data` | 两个数据库的全部数据 |
+| 卷名 | 所在 | 挂载点 | 内容 |
+|---|---|---|---|
+| `open-webui-data` | 内网 | `/app/backend/data` | 会话、上传文件、头像、本地嵌入与语音识别模型缓存 |
+| `open-terminal-home` | 内网 | `/home` | 各用户的 Linux 家目录 |
+| `postgres-data` | 内网 | `/var/lib/postgresql/data` | openwebui 库（关系数据 + 向量） |
+| `litellm-postgres-data` | 外联网 | `/var/lib/postgresql/data` | litellm 库（请求日志、花费、key） |
+
+Docling 和网关都无状态，不需要数据卷。
 
 ---
 
 ## 4. 前置要求
 
-- **Docker** 与 **Docker Compose v2**（`docker compose` 而非 `docker-compose`）
-- 磁盘 **10GB** 以上可用空间
-- **一个 OpenAI 兼容的 API 端点及其密钥**
+- 三处机器都要 **Docker** 与 **Docker Compose v2**（`docker compose` 而非 `docker-compose`）
+- **内网服务器**：磁盘 10GB 以上；能访问外联网 LiteLLM 的 4000 端口
+- **外联网 LiteLLM 服务器**：能访问外部模型服务，以及 DGX Spark 的 5001 端口
+- **DGX Spark**：NVIDIA Container Toolkit（DGX OS 自带）
+- **一个 OpenAI 兼容的上游端点及其密钥**，提供 `/v1/chat/completions` 与 `/v1/models`。OpenAI 官方、OpenRouter、Azure OpenAI、自建 vLLM、CLIProxyAPI 都可以——填 URL 即可
 
-上游端点需要满足两点：
+本地测试时四个 compose 项目都在同一台机器上（见第 1 节「本地测试环境」）。除此之外无需安装 Python 或任何其它运行时——全部在容器内。
 
-1. 提供 `/v1/chat/completions` 与 `/v1/models`
-2. 至少有一个轻量模型可用于内容审查（每次用户请求都会调用一次）
-
-OpenAI 官方、OpenRouter、Azure OpenAI、自建 vLLM 都可以——填 URL 即可，本栈不关心它是什么。
-
-若上游是跑在本机的容器，用 `http://host.docker.internal:<端口>/v1` 访问，**不要把它接进 `ai-net`**。
-
-除此之外无需安装 Ollama、Python 或任何其它运行时——全部在容器内。
+> 内网服务器若不能上外网：Open WebUI 的本地嵌入模型和语音识别模型首次使用时要从 HuggingFace 下载，需提前把 `open-webui-data` 卷里的 `cache/` 拷过去。另外，联网搜索、网页抓取和 Open Terminal 里的 `pip install` 等会直接访问外网，不经过 LiteLLM。
 
 ---
 
 ## 5. 从零部署
 
-### 步骤 1：准备配置文件
+按依赖顺序：先 DGX Spark 上的 Docling，再外联网的 LiteLLM，最后内网主栈。三处各自 `cp .env.example .env` 再填值；密钥用 `openssl rand -hex 24` 生成，**不要沿用示例**。
+
+### 步骤 1：DGX Spark —— Docling
 
 ```bash
-cd /path/to/project
-cp .env.example .env
+cd docling && cp .env.example .env
 ```
 
-`.env.example` 含全部 46 个配置项，其中 6 处 `<尖括号>` 必须替换（下一步说明），其余保持默认即可。
-
-### 步骤 2：生成密钥
-
-四个密钥必须改成你自己生成的值，**不要沿用示例**：
+| 变量 | 值 |
+|---|---|
+| `DOCLING_API_KEY` | `openssl rand -hex 24`。LiteLLM 那边要填同一个值 |
+| `DOCLING_BIND_ADDR` | 模板默认 `0.0.0.0`（LiteLLM 在另一台服务器上），并用防火墙只放行 LiteLLM 服务器；也可以填 Spark 在外联网的网卡 IP |
+| `OFD_CONVERT_TIMEOUT`、`OFD_MAX_PARALLEL` | 可选，默认 120 秒、2 个并发（见 2.13） |
 
 ```bash
-openssl rand -hex 32
+docker compose up -d --build
 ```
 
-`.env` 里 6 处 `<尖括号>` 必须替换（数据库密码出现两次），**全部在 `.env` 一个文件里**，其它配置文件不含密钥：
-
-| 变量 | 生成方式 | 用途 |
-|---|---|---|
-| `WEBUI_SECRET_KEY` | `openssl rand -hex 32` | JWT 签名。**改动会导致所有人登出** |
-| `POSTGRES_PASSWORD` | `openssl rand -hex 32` | 数据库密码。**同时要同步到下方 `DATABASE_URL` 里** |
-| `LITELLM_MASTER_KEY` | `openssl rand -hex 24` | LiteLLM 管理 UI 登录 + 入站鉴权 |
-| `OPEN_TERMINAL_API_KEY` | `openssl rand -hex 24` | Open WebUI 访问 Open Terminal 的凭据 |
-| `UPSTREAM_API_KEY` | 你的上游供应商提供 | 不是自己生成的 |
-
-> `litellm/config.yaml` 里的 `master_key` 写的是 `os.environ/LITELLM_MASTER_KEY`——从 `.env` 注入，不必也不要在那里填明文。
->
-> Open WebUI 访问 LiteLLM 用的凭据由 compose 自动设为 `LITELLM_MASTER_KEY`，**无需再单独维护一个必须相同的值**。
-
-### 步骤 3：配置上游
-
-在 `.env` 里填入你的上游端点：
+`docling/docker-compose.yml` 默认就是 Spark 配置：docling 用 `docling-serve-cu130:v1.41.0`（DGX Spark 是 ARM64 + Blackwell GPU、CUDA 13，这个镜像发布了 `linux/arm64`），并通过 `deploy.resources.reservations.devices` 拿到全部 GPU，等同 `docker run --gpus all`。前提是装了 NVIDIA Container Toolkit，DGX OS 自带。确认 Docling 确实在用 GPU：
 
 ```bash
-UPSTREAM_API_BASE=https://api.openai.com/v1        # 换成你的上游
-UPSTREAM_API_KEY=sk-你的上游密钥
+docker exec docling python -c "import torch; ok = torch.cuda.is_available(); print(ok, torch.cuda.get_device_name(0) if ok else '')"
 ```
 
-上游若是跑在本机的容器，用宿主机地址访问它：
+期望输出 `True` 和 GPU 名称。输出 `False` 说明容器没拿到 GPU，Docling 会悄悄退回 CPU，能用但慢。
+
+`--build` 会在本机构建网关镜像，需要能访问 Docker Hub、Debian 软件源和 PyPI；docling 的 cu130 镜像要从 quay.io 拉，arm64 压缩约 5.4GB。Spark 不能上外网时，在一台能上网的 ARM64 机器（比如 M 系列 Mac）上准备好两个镜像，再拷过去：
 
 ```bash
-UPSTREAM_API_BASE=http://host.docker.internal:8317/v1
+cd docling && docker compose build docling-gateway && docker pull --platform linux/arm64 quay.io/docling-project/docling-serve-cu130:v1.41.0
 ```
-
-> **不要把上游容器接进 `ai-net`。** 它是外部服务，就该走网络地址。共享内网会把两个生命周期绑在一起——`docker compose down` 要处理它的网络连接，`--remove-orphans` 可能误删它，全是自找的麻烦。
->
-> ⚠️ **平台差异**：macOS 的 Docker Desktop 会把 `127.0.0.1` 绑定的端口转发进虚拟机，所以上面这个地址能通。**Linux 上不行**——容器经网桥访问宿主机时，环回地址上的端口不可达。Linux 部署时上游填真实 URL（OpenRouter、OpenAI 等）即可，本就不该指向本机。
-
-本仓库的 `cliproxyapi/` 是一个上游部署示例，**有自己的 compose 文件、自己的网络、自己的生命周期**。它的配置同样从模板开始：
 
 ```bash
-cd cliproxyapi && cp config.example.yaml config.yaml
+docker save docling-gateway:1.0.0 quay.io/docling-project/docling-serve-cu130:v1.41.0 | gzip > docling-images.tar.gz
 ```
 
-编辑 `config.yaml` 填入 `api-keys`（自行生成，需与主栈 `.env` 的 `UPSTREAM_API_KEY` 一致）和 `secret-key`（管理面板密码，填明文即可，程序启动时会自动哈希），然后：
+在 Spark 上：
 
 ```bash
-cd cliproxyapi && docker compose up -d
+gunzip -c docling-images.tar.gz | docker load
 ```
 
-首次启动需完成 OAuth 授权：浏览器打开 `http://127.0.0.1:8317`，按提示操作，凭据会写入 `auths/`。
+之后去掉 `--build` 启动即可。
 
-它与主栈是两个互不感知的 compose 项目——主栈 `down` 不影响它，它重启也不影响主栈。想换成 OpenRouter 之类的托管服务，整个目录删掉、只改 `.env` 一行即可。
+> **本地测试（Mac 等没有 NVIDIA GPU 的机器）**：在本地的 `docling/.env` 里加一行 `COMPOSE_FILE=docker-compose.yml:docker-compose.cpu.yml`，叠加的 `docker-compose.cpu.yml` 会把 docling 换回 CPU 镜像并去掉 GPU 分配，其余命令和 Spark 上一样；`DOCLING_BIND_ADDR` 改成 `127.0.0.1`。不加这行，没有 NVIDIA 驱动的机器上 docling 起不来。
 
-### 步骤 4：核对模型列表
+### 步骤 2：外联网 —— LiteLLM
 
-查询上游实际可用的模型，把返回结果同步到 `litellm/config.yaml` 的 `model_list`。地址与密钥已由环境变量注入，这里只需写模型名：
-
-```yaml
-  - model_name: 你要展示的名字
-    litellm_params:
-      <<: *upstream          # 复用第一条里定义的连接参数
-      model: openai/上游真实模型名
+```bash
+cd litellm && cp .env.example .env
 ```
 
-同时确认 `GUARD_MODEL` 指向的审查模型（默认 `gpt-6-sol`）在上游**真的能调用**——`/v1/models` 列出不代表可用，要发一次真实请求（见 9.17）。不可用就在 `.env` 里换成任一可用模型。
+| 变量 | 值 |
+|---|---|
+| `LITELLM_MASTER_KEY` | `openssl rand -hex 24`。/ui 登录密码，也用于校验入站请求 |
+| `LITELLM_POSTGRES_PASSWORD` | `openssl rand -hex 24`。LiteLLM 专用库的密码 |
+| `UPSTREAM_API_BASE` / `UPSTREAM_API_KEY` | 上游模型服务的地址与密钥 |
+| `DOCLING_URL` | `http://<DGX Spark 地址>:5001`；本地 `http://host.docker.internal:5001` |
+| `DOCLING_API_KEY` | 与步骤 1 相同 |
+| `LITELLM_BIND_ADDR` | 生产 `0.0.0.0`，并用防火墙只放行内网 Open WebUI 服务器；本地 `127.0.0.1` |
 
-### 步骤 5：启动全栈
+核对模型列表：查询上游实际可用的模型，同步到 `config.yaml` 的 `model_list`（格式见 6.4）。`/v1/models` 列出不代表能调用，要发一次真实请求（见 9.17）。
 
 ```bash
 docker compose up -d
 ```
 
-首次启动会做三件事，约 2–5 分钟：
-
-1. 拉取镜像
-2. Postgres 初始化，并执行 `postgres/init/` 下的脚本创建 `litellm` 库
-3. Open WebUI 与 LiteLLM 各自建表
-
-### 步骤 6：等待就绪
+首次启动会初始化 `litellm-postgres` 并建表，约 1–2 分钟。等两个容器都显示 `(healthy)`：
 
 ```bash
 docker compose ps
 ```
 
-等到 `postgres` 和 `open-webui` 都显示 `(healthy)`。
+> `config.yaml` 的 `master_key` 写的是 `os.environ/LITELLM_MASTER_KEY`——从 `.env` 注入，不要在那里填明文。
 
-### 步骤 7：创建管理员
+### 步骤 3：内网 —— Open WebUI + Open Terminal + PostgreSQL
 
-浏览器打开 `http://localhost:3000`，**第一个注册的用户自动成为管理员**。
+在仓库根目录：
+
+```bash
+cp .env.example .env
+```
+
+| 变量 | 值 | 用途 |
+|---|---|---|
+| `WEBUI_SECRET_KEY` | `openssl rand -hex 32` | JWT 签名。**改动会导致所有人登出** |
+| `POSTGRES_PASSWORD` | `openssl rand -hex 32` | 数据库密码。**同时要同步到 `DATABASE_URL` 里** |
+| `OPEN_TERMINAL_API_KEY` | `openssl rand -hex 24` | Open WebUI 访问 Open Terminal 的凭据 |
+| `LITELLM_BASE_URL` | `http://<外联网 LiteLLM 地址>:4000`；本地 `http://host.docker.internal:4000` | 唯一的对外出口 |
+| `LITELLM_API_KEY` | 步骤 2 的 `LITELLM_MASTER_KEY`，或在 LiteLLM /ui 里另发的虚拟 key | 模型和 Docling 共用 |
+
+compose 用这两项拼出 `OPENAI_API_BASE_URL=<LITELLM_BASE_URL>/v1` 和 `DOCLING_SERVER_URL=<LITELLM_BASE_URL>/docling`，key 两处共用，不用在 `.env` 里重复填。
+
+```bash
+docker compose up -d
+```
+
+首次启动约 2–5 分钟（拉镜像、Postgres 初始化、Open WebUI 建表）。等 `postgres` 和 `open-webui` 都显示 `(healthy)`：
+
+```bash
+docker compose ps
+```
+
+### 步骤 4：创建管理员
+
+浏览器打开 `http://<内网服务器>:3000`，**第一个注册的用户自动成为管理员**。
 
 注册完成后建议立即在 `.env` 中改为 `ENABLE_SIGNUP=False`，然后重建容器：
 
@@ -356,6 +426,24 @@ docker compose up -d open-webui
 ```
 
 > 注意是 `up -d`，不是 `restart`——原因见[第 9.1 节](#91-restart-不重新读取-env)。
+
+### 本地测试：用 CLIProxyAPI 模拟上游
+
+`cliproxyapi/` 代表**公司外部的大模型服务**，生产上不部署到公司服务器。本地测试时用它模拟上游，配置从模板开始：
+
+```bash
+cd cliproxyapi && cp config.example.yaml config.yaml
+```
+
+编辑 `config.yaml` 填入 `api-keys`（自行生成，需与 `litellm/.env` 的 `UPSTREAM_API_KEY` 一致）和 `secret-key`（管理面板密码，填明文即可，程序启动时会自动哈希），然后：
+
+```bash
+cd cliproxyapi && docker compose up -d
+```
+
+首次启动需完成 OAuth 授权：浏览器打开 `http://127.0.0.1:8317`，按提示操作，凭据会写入 `auths/`。`litellm/.env` 里填 `UPSTREAM_API_BASE=http://host.docker.internal:8317/v1`。
+
+> ⚠️ **平台差异**：macOS 的 Docker Desktop 会把绑在 `127.0.0.1` 的端口转发给 `host.docker.internal`，本地测试的这几个地址都能通。**Linux 上不行**——容器经网桥访问宿主机时，环回地址上的端口不可达。在 Linux 上做本地测试，要把各 `.env` 里的 `*_BIND_ADDR` 改成 `0.0.0.0` 或宿主机的网桥地址。
 
 ---
 
@@ -368,7 +456,8 @@ docker compose up -d open-webui
 | `WEBUI_DOCKER_TAG` | `main` | Open WebUI 镜像标签 |
 | `OPEN_WEBUI_PORT` | `3000` | 前端端口。**唯一对外暴露的端口** |
 | `OPEN_TERMINAL_PORT` | `8000` | 仅绑 `127.0.0.1` |
-| `LITELLM_PORT` | `4000` | 仅绑 `127.0.0.1` |
+
+LiteLLM、Docling 的端口和绑定地址在各自目录的 `.env` 里（`LITELLM_PORT` / `LITELLM_BIND_ADDR`、`DOCLING_PORT` / `DOCLING_BIND_ADDR`）。
 
 > 不要设置 `PORT` 变量——它会破坏 Open WebUI 的端口映射（容器内固定 8080）。
 
@@ -383,26 +472,42 @@ docker compose up -d open-webui
 | `CORS_ALLOW_ORIGIN` | 生产改为具体域名 | 当前 `*` 仅适合本机 |
 | **`ENABLE_FORWARD_USER_INFO_HEADERS`** | **`True`** | **用户归属的前提**，见 6.5 |
 
-### 6.3 `.env` — 模型后端
+### 6.3 `.env` — 模型后端（内网只配 LiteLLM）
 
 ```bash
-ENABLE_OLLAMA_API=False                        # 关闭，侧边栏不再出现 Ollama 入口
+ENABLE_OLLAMA_API=False                              # 关闭，侧边栏不再出现 Ollama 入口
 ENABLE_OPENAI_API=True
-OPENAI_API_BASE_URL=http://litellm:4000/v1     # 指向 LiteLLM，不是上游
-OPENAI_API_KEY=<与 config.yaml 的 master_key 相同>
-AIOHTTP_CLIENT_TIMEOUT=300                     # 首 token 慢时调大
+LITELLM_BASE_URL=http://host.docker.internal:4000    # 生产填外联网 LiteLLM 地址
+LITELLM_API_KEY=<LiteLLM 的 master key 或虚拟 key>
+AIOHTTP_CLIENT_TIMEOUT=300                           # 首 token 慢时调大
 ```
 
-**上游配置**（本栈的外部依赖）：
+compose 在 open-webui 的 `environment` 里由这两项拼出四个变量（覆盖 env_file，只有一个来源）：
+
+| 变量 | 值 |
+|---|---|
+| `OPENAI_API_BASE_URL` | `${LITELLM_BASE_URL}/v1` |
+| `OPENAI_API_KEY` | `${LITELLM_API_KEY}` |
+| `DOCLING_SERVER_URL` | `${LITELLM_BASE_URL}/docling` |
+| `DOCLING_API_KEY` | `${LITELLM_API_KEY}` |
+
+这四项都是 **PersistentConfig**（库里的键 `openai.api_base_urls`、`openai.api_keys`、`rag.docling_server_url`、`rag.docling_api_key`），只在数据库没有对应键时播种。已有部署改了地址或 key，要先删掉这几行再重建：
+
+```bash
+docker exec postgres psql -U openwebui -d openwebui -c "DELETE FROM config WHERE key IN ('openai.api_base_urls','openai.api_keys','rag.docling_server_url','rag.docling_api_key');"
+```
+
+```bash
+docker compose up -d --force-recreate open-webui
+```
+
+**上游与 Docling 的地址**在外联网的 `litellm/.env`：
 
 ```bash
 UPSTREAM_API_BASE=https://api.openai.com/v1    # 任一 OpenAI 兼容端点
 UPSTREAM_API_KEY=<你的上游密钥>
-
-# 审查模型的上游。留空则与上面同源；
-# 想让审查走另一家更便宜的供应商时才需要单独设置
-# GUARD_API_BASE=
-# GUARD_API_KEY=
+DOCLING_URL=http://<DGX Spark 地址>:5001
+DOCLING_API_KEY=<与 docling/.env 相同>
 ```
 
 ### 6.4 `litellm/config.yaml` — 网关配置
@@ -414,7 +519,7 @@ model_list:
   - model_name: gpt-5.6-sol
     litellm_params: &upstream          # 定义锚点
       model: openai/gpt-5.6-sol
-      api_base: os.environ/UPSTREAM_API_BASE   # 从 .env 注入，不硬编码
+      api_base: os.environ/UPSTREAM_API_BASE   # 从 litellm/.env 注入，不硬编码
       api_key: os.environ/UPSTREAM_API_KEY
   - model_name: gpt-6-sol
     litellm_params:
@@ -470,6 +575,20 @@ general_settings:
       litellm_user_role: "customer"       # → LiteLLM_EndUserTable
     - header_name: "X-OpenWebUI-User-Id"
       litellm_user_role: "internal_user"  # → LiteLLM_UserTable
+```
+
+**Docling 透传**（原因见 2.12）：
+
+```yaml
+general_settings:
+  pass_through_endpoints:
+    - path: "/docling"
+      target: os.environ/DOCLING_URL            # DGX Spark 上的 Docling
+      include_subpath: true                     # /docling/v1/... → <DOCLING_URL>/v1/...
+      auth: true                                # 入站要求 LiteLLM key
+      headers:
+        X-Api-Key: os.environ/DOCLING_API_KEY   # 出站换成 Docling 自己的 key
+      timeout: 600
 ```
 
 ### 6.5 用户归属机制
@@ -555,22 +674,29 @@ docker compose up -d --no-deps --force-recreate open-terminal
 
 ### 6.8 知识库文档提取（Docling）
 
-上传到知识库的文件由 `docling` 服务提取成 Markdown（原因见 2.11）：
+上传到知识库的文件经 LiteLLM 转给 DGX Spark 上的网关，OFD 先转成 PDF，再由 Docling 提取成 Markdown（原因见 2.11–2.13）：
 
 | 变量 | 值 | 说明 |
 |---|---|---|
-| `CONTENT_EXTRACTION_ENGINE` | `docling` | 留空则用内置提取器，表格会被拍平 |
-| `DOCLING_SERVER_URL` | `http://docling:5001` | 服务名访问，不发布宿主端口 |
-| `DOCLING_PARAMS` | `{"ocr_engine":"rapidocr"}` | 扫描件 OCR 用 RapidOCR（中英文）——docling 默认的 OCR 语言里没有中文 |
+| `CONTENT_EXTRACTION_ENGINE` | `docling` | 内网 `.env`。留空则用内置提取器，表格会被拍平 |
+| `DOCLING_SERVER_URL` | `${LITELLM_BASE_URL}/docling` | compose 拼出，经 LiteLLM 透传 |
+| `DOCLING_API_KEY` | `${LITELLM_API_KEY}` | compose 拼出，由 LiteLLM 校验 |
+| `DOCLING_PARAMS` | `{"ocr_engine":"rapidocr"}` | 内网 `.env`。扫描件 OCR 用 RapidOCR（中英文）——docling 默认的 OCR 语言里没有中文 |
 
-这三项是 **PersistentConfig**：`.env` 只在数据库没有对应键时播种，之后以管理面板 Admin → Settings → Documents 为准。
+这几项都是 **PersistentConfig**：只在数据库没有对应键时播种，之后以管理面板 Admin → Settings → Documents 为准（改地址的方法见 6.3）。
 
 只对**之后上传或重新处理**的文件生效。切换引擎前已在知识库里的文件，要重新上传（或在管理面板重新索引）才会按新方式提取。
 
-确认上传确实经过了 Docling：
+确认上传确实经过了 Docling（在 DGX Spark 上执行）：
 
 ```bash
 docker logs --since 10m docling 2>&1 | grep 'POST /v1/convert/file'
+```
+
+OFD 的转换记录在网关日志里，成功一份一行 `OFD → PDF`，失败会带上原因：
+
+```bash
+docker logs --since 10m docling-gateway 2>&1 | grep OFD
 ```
 
 ---
@@ -579,11 +705,13 @@ docker logs --since 10m docling 2>&1 | grep 'POST /v1/convert/file'
 
 ### 7.1 全部服务健康
 
+三处分别在各自目录下执行：
+
 ```bash
 docker compose ps
 ```
 
-期望 `postgres` 和 `open-webui` 为 `(healthy)`，其余为 `Up`。
+期望 `postgres`、`open-webui`、`litellm`、`litellm-postgres`、`docling-gateway`、`docling` 为 `(healthy)`，`open-terminal` 为 `Up`。
 
 ### 7.2 审查是否生效
 
@@ -599,7 +727,7 @@ docker compose ps
 ### 7.3 用户归属是否记录
 
 ```bash
-docker exec postgres psql -U openwebui -d litellm -tAc "SELECT \"startTime\", \"user\", end_user FROM \"LiteLLM_SpendLogs\" ORDER BY \"startTime\" DESC LIMIT 3;"
+docker exec litellm-postgres psql -U litellm -d litellm -tAc "SELECT \"startTime\", \"user\", end_user FROM \"LiteLLM_SpendLogs\" ORDER BY \"startTime\" DESC LIMIT 3;"
 ```
 
 `end_user` 应为邮箱，`user` 应为用户 UUID。若为空或 `default_user_id`，说明请求头未生效——见[第 9 节](#9-踩过的坑)。
@@ -626,6 +754,22 @@ docker logs --since 2m open-terminal 2>&1 | grep -E 'openapi|POST'
 
 期望看到 `GET /openapi.json 200` 以及后续的 `POST` 工具调用。首次使用会稍慢——见 9.15。
 
+### 7.6 Docling 经 LiteLLM 可用
+
+在 LiteLLM 服务器上执行（`<key>` 换成 LiteLLM key）：
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" -H "X-Api-Key: <key>" http://127.0.0.1:4000/docling/health
+```
+
+期望 `200`；不带 key 应为 `401`。再在 Open WebUI 的知识库上传一个带表格的 Word 或 Excel，打开提取结果，表格应是 Markdown 表格；再传一张 OFD 发票，金额和税号应原样出现。
+
+在 DGX Spark 上确认 Docling 本体没有对外端口（期望输出为空），所有请求都必须经过网关：
+
+```bash
+docker port docling
+```
+
 ---
 
 ## 8. 日常运维
@@ -639,13 +783,19 @@ http://127.0.0.1:4000/ui
 | | |
 |---|---|
 | 用户名 | `admin` |
-| 密码 | `config.yaml` 里的 `master_key` |
+| 密码 | `litellm/.env` 里的 `LITELLM_MASTER_KEY` |
 
-可看：**Logs**（逐条请求 + 用户归属）、**Usage**（按用户花费）、**Guardrails**（拦截统计）。
+在 LiteLLM 服务器上访问；从别的机器访问要经防火墙放行。可看：**Logs**（逐条请求 + 用户归属）、**Usage**（按用户花费）。
 
-想改成独立账号密码，在 `.env` 加 `UI_USERNAME` / `UI_PASSWORD` 后重建容器。
+想改成独立账号密码，在 `litellm/.env` 加 `UI_USERNAME` / `UI_PASSWORD`，并在 `litellm/docker-compose.yml` 的 litellm `environment` 里引用这两个变量，然后重建容器。
 
 ### 8.2 查询某用户说了什么
+
+在 LiteLLM 服务器上进库：
+
+```bash
+docker exec -it litellm-postgres psql -U litellm -d litellm
+```
 
 ```sql
 SELECT "startTime",
@@ -657,12 +807,6 @@ WHERE end_user = 'user@example.com'
 ORDER BY "startTime" DESC LIMIT 20;
 ```
 
-只看被拦截的，追加：
-
-```sql
-AND response::text LIKE '%内容安全策略拦截%'
-```
-
 > **注意**：`messages` 列对普通 chat completion **永远是空的**——LiteLLM 源码里只有 `call_type == "_arealtime"` 才填充它。输入内容实际存在 `proxy_server_request` 列里。
 
 ### 8.3 更新镜像
@@ -672,10 +816,12 @@ AND response::text LIKE '%内容安全策略拦截%'
 | 组件 | 标签示例 | 修改位置 | 最新 release |
 |---|---|---|---|
 | open-webui | `v0.13.5` | `.env` 的 `WEBUI_DOCKER_TAG` | github.com/open-webui/open-webui/releases |
-| litellm | `v1.108.26` | `docker-compose.yml` | github.com/BerriAI/litellm/releases（跟 `1.108.x` LTS 线，release 名带 `(LTS)`；跳过 `-rc` / `-dev`） |
+| litellm | `v1.108.26` | `litellm/docker-compose.yml` | github.com/BerriAI/litellm/releases（跟 `1.108.x` LTS 线，release 名带 `(LTS)`；跳过 `-rc` / `-dev`） |
 | open-terminal | `0.18.9`（镜像标签**不带 v**；GitHub 标签从 0.14.1 起写作 `v0.14.1`） | `docker-compose.yml` | github.com/open-webui/open-terminal/releases |
-| pgvector | `0.8.7-pg17` | `docker-compose.yml` | github.com/pgvector/pgvector 的 CHANGELOG.md |
-| docling | `v1.41.0`（带 v） | `docker-compose.yml` | github.com/docling-project/docling-serve/releases |
+| pgvector | `0.8.7-pg17` | `docker-compose.yml` 与 `litellm/docker-compose.yml`（两处保持一致） | github.com/pgvector/pgvector 的 CHANGELOG.md |
+| docling | `v1.41.0`（带 v） | `docling/docker-compose.yml`（cu130 镜像）与 `docker-compose.cpu.yml`（本地 CPU 镜像），两处同版本 | github.com/docling-project/docling-serve/releases |
+| docling-gateway | `1.0.0`（自己的版本号，改了网关代码就加一） | `docling/docker-compose.yml` 的 `image:` | —— |
+| 网关依赖 | easyofd `20260427`（按日期发版）、基础镜像 `python:3.12.16-slim` | `docling/gateway/requirements.txt`、`Dockerfile` | pypi.org/project/easyofd、hub.docker.com/_/python |
 | cli-proxy-api（上游） | `v8.1.17` | `cliproxyapi/docker-compose.yml` | github.com/router-for-me/CLIProxyAPI/releases |
 
 改标签前先确认该镜像标签确实存在（只读，不下载）：
@@ -686,18 +832,26 @@ docker buildx imagetools inspect ghcr.io/berriai/litellm:v1.108.26 --format '{{.
 
 **更新流程**
 
-1. 确认栈在运行：`docker compose ps`。停着的话先 `docker compose up -d`（见 9.16）。
+1. 确认要升级的那处在运行：在对应目录 `docker compose ps`。停着的话先 `docker compose up -d`（见 9.16）。
 2. **备份两个库，备份不完整就停下**——open-webui 与 litellm 启动时都会自动跑数据库迁移，且不可逆：
 
+内网：
+
 ```bash
-for db in openwebui litellm; do docker exec postgres pg_dump -U openwebui -d $db > ~/$db-backup-$(date +%F-%H%M).sql; done
+docker exec postgres pg_dump -U openwebui -d openwebui > ~/openwebui-backup-$(date +%F-%H%M).sql
+```
+
+外联网 LiteLLM 服务器：
+
+```bash
+docker exec litellm-postgres pg_dump -U litellm -d litellm > ~/litellm-backup-$(date +%F-%H%M).sql
 ```
 
 确认两个文件非零字节，且末尾 10 行内有 `PostgreSQL database dump complete`。
 
 > PostgreSQL 17.6 起，dump 末尾会多一行 `\unrestrict <令牌>`（CVE-2025-8714 修复），结束标记因此不在最后一行。脚本化校验时检查末尾 10 行，只看最后 3 行会误判为不完整。
 
-3. 改标签，然后拉取并重建：
+3. 改标签，然后在对应目录拉取并重建（改了网关依赖或代码，再加 `--build`）：
 
 ```bash
 docker compose pull && docker compose up -d
@@ -709,7 +863,7 @@ docker compose pull && docker compose up -d
 docker exec postgres psql -U openwebui -d openwebui -c "ALTER EXTENSION vector UPDATE;"
 ```
 
-5. 重跑[第 7 节](#7-验证)的验证。litellm 升级后尤其要确认 SpendLogs 落库仍是脱敏文本（见 9.14）——它依赖 litellm 内部的请求快照行为。
+5. 重跑[第 7 节](#7-验证)的验证。litellm 升级后尤其要确认 Docling 透传（7.6）仍然可用——它依赖 LiteLLM 的 `pass_through_endpoints` 行为。docling 或 easyofd 升级后，传一张 OFD 发票确认转换和金额提取仍然正常。
 
 **回滚**：改回旧标签只够回滚无状态组件。open-webui、litellm 升级时跑过迁移，回滚需要**镜像和数据库一起还原**（用第 2 步的备份）。
 
@@ -717,20 +871,34 @@ docker exec postgres psql -U openwebui -d openwebui -c "ALTER EXTENSION vector U
 
 ### 8.4 备份
 
+内网（仓库根目录）：
+
 ```bash
 docker exec postgres pg_dumpall -U openwebui > backup-$(date +%F).sql
 ```
 
 ```bash
-tar czf config-$(date +%F).tar.gz .env litellm/ postgres/
+tar czf config-$(date +%F).tar.gz .env
 ```
+
+外联网 LiteLLM 服务器（`litellm/` 目录）：
+
+```bash
+docker exec litellm-postgres pg_dumpall -U litellm > backup-litellm-$(date +%F).sql
+```
+
+```bash
+tar czf config-litellm-$(date +%F).tar.gz .env config.yaml
+```
+
+Docling 和网关无状态，只需留好 `docling/.env`。
 
 ### 8.5 日志
 
-各容器日志已限制为 `10MB × 3` 轮转，不会撑爆磁盘。
+各容器日志已限制为 `10MB × 3` 轮转，不会撑爆磁盘。在对应目录下查看，例如外联网的 LiteLLM：
 
 ```bash
-docker compose logs -f --tail 100 litellm
+cd litellm && docker compose logs -f --tail 100 litellm
 ```
 
 ---
@@ -922,15 +1090,19 @@ docker exec postgres psql -U openwebui -d openwebui -c "UPDATE config SET value=
 
 **原因**：compose 里这 2 个是**单文件挂载**，绑定的是具体的文件，不是路径：
 
-- `litellm/config.yaml`
-- `open-terminal/fontconfig-local.conf`
+- `litellm/config.yaml`（由 `litellm/docker-compose.yml` 挂载）
+- `open-terminal/fontconfig-local.conf`（由根目录 compose 挂载）
 
 `git switch`、`git merge` 遇到内容不同的文件时会删除并重建，运行中的容器还绑着已删除的旧文件。用会替换文件的编辑器保存时也可能这样。
 
 **解决**：重启对应容器，启动时会重新挂载：
 
 ```bash
-docker compose restart litellm open-terminal
+cd litellm && docker compose restart litellm
+```
+
+```bash
+docker compose restart open-terminal
 ```
 
 切换分支、合并或拉取代码后，只要动过这 2 个文件，就重启一次。之后验证：
@@ -945,25 +1117,26 @@ docker exec litellm sh -c 'cat /app/config.yaml > /dev/null && echo OK'
 
 ### 10.1 端口暴露现状
 
-| 服务 | 绑定 | 可达范围 |
-|---|---|---|
-| open-webui | `0.0.0.0:3000` | **局域网可访问** |
-| litellm | `127.0.0.1:4000` | 仅本机 |
-| open-terminal | `127.0.0.1:8000` | 仅本机 |
-| postgres | 仅 `ai-net` | 仅容器间 |
+| 服务 | 所在 | 绑定 | 可达范围 |
+|---|---|---|---|
+| open-webui | 内网 | `0.0.0.0:3000` | 内网用户访问 |
+| open-terminal | 内网 | `127.0.0.1:8000` | 仅本机 |
+| postgres | 内网 | 仅 `ai-net` | 仅容器间 |
+| litellm | 外联网 | 本地 `127.0.0.1:4000`；生产 `0.0.0.0:4000` | 生产用防火墙只放行内网 Open WebUI 服务器 |
+| litellm-postgres | 外联网 | 仅 `litellm-net` | 仅容器间 |
+| docling-gateway | DGX Spark | 本地 `127.0.0.1:5001`；生产 `0.0.0.0:5001` | 生产用防火墙只放行 LiteLLM 服务器；除 `/health` 外都要 `X-Api-Key`（网关先校验，没有 key 的上传不会触发 OFD 转换） |
+| docling | DGX Spark | 仅 `docling-net` | 仅网关；自身也校验 `X-Api-Key` |
 
-只有前端对局域网开放，这是预期行为。
+内网到 LiteLLM 这一段走明文 HTTP，传的是对话内容和用户身份请求头。跨机器部署时，建议在 LiteLLM 前加 HTTPS 反向代理，至少用防火墙把 4000 端口限定给内网 Open WebUI 服务器。
 
 ### 10.2 用户身份可被伪造
 
-用户身份来自**明文请求头**，且所有流量共用一个 master key。**任何能连上 LiteLLM 4000 端口的主体，改个请求头就能冒充任意用户**——记错账、绕过他人预算、污染审计日志。
+用户身份来自**明文请求头**。任何持有 LiteLLM key、又能连上 4000 端口的主体，改个请求头就能冒充任意用户——记错账、绕过他人预算、污染审计日志。
 
-当前只有两类主体能做到：
+拆分部署后：
 
-1. **本机进程**——单人开发机威胁较低
-2. **`ai-net` 上的其它容器**——尤其是 **open-terminal**，它给 agent 提供真实 shell，容器内访问 `litellm:4000` 即可伪造身份
-
-若要收紧，方向是把 open-terminal 从 `ai-net` 摘出去单独组网（它本不需要直连 LiteLLM）。
+1. LiteLLM 与 Open Terminal 不在同一台机器、同一个 Docker 网络；open-terminal 也拿不到 LiteLLM key（只注入给 open-webui）
+2. 剩下的风险在 key 本身：内网 `.env` 的 `LITELLM_API_KEY` 若用 master key，泄露后既能冒充任何人，也能登录 /ui。建议在 LiteLLM /ui 给 Open WebUI 单独发一个虚拟 key，master key 只留在外联网
 
 ### 10.3 更彻底的方案
 
@@ -974,33 +1147,41 @@ Open WebUI 支持 `FORWARD_USER_INFO_HEADER_JWT_SECRET`——设置后发**签�
 仓库已带 `.gitignore`，默认排除：
 
 ```
-.env                      全部密钥：数据库密码、master_key、上游 API 密钥
+.env                      内网：数据库密码、JWT 密钥、Open Terminal key、LiteLLM key
+litellm/.env              外联网：master key、LiteLLM 库密码、上游 API 密钥、Docling key
+docling/.env              Docling key
 cliproxyapi/auths/        上游 OAuth 凭据
 cliproxyapi/logs/         运行日志
 ```
 
-上游密钥只存在于 `.env`——`litellm/config.yaml` 用 `os.environ/` 引用，本身不含上游凭据。
-
-`litellm/config.yaml` 仍含 `master_key`，在 `.gitignore` 里以注释形式预留了一行；若你的仓库对外公开，取消那行注释把它也排除掉。
+`litellm/config.yaml` 的上游凭据和 `master_key` 都用 `os.environ/` 引用，文件本身不含密钥，可以进版本库。
 
 ### 10.5 对话原文入库
 
-`store_prompts_in_spend_logs: true` 会把**全部对话原文**存进 `litellm` 库。仅落在本机数据库、不外发，但涉及隐私合规时需评估。关闭方法是把该项设为 `false`（代价是失去"用户说了什么"的排查能力）。
+`store_prompts_in_spend_logs: true` 会把**全部对话原文**存进外联网 LiteLLM 服务器上的 `litellm` 库（`litellm-postgres`）。审查与脱敏已停用，原文里的密钥、个人信息也会原样入库，涉及隐私合规时需评估。关闭方法是把该项设为 `false`（代价是失去"用户说了什么"的排查能力）。
 
 ---
 
 ## 附：常用命令
 
 ```bash
-docker compose up -d                      # 启动主栈
+docker compose up -d                                   # 内网主栈（仓库根目录）
 ```
 
 ```bash
-cd cliproxyapi && docker compose up -d    # 启动上游（独立项目）
+cd litellm && docker compose up -d                     # 外联网 LiteLLM
 ```
 
 ```bash
-docker compose up -d --force-recreate open-webui   # 改了 .env 后重建
+cd docling && docker compose up -d --build             # Docling + 网关（本地 Mac 的 .env 里要有 COMPOSE_FILE，见步骤 1）
+```
+
+```bash
+cd cliproxyapi && docker compose up -d                 # 上游模拟（仅本地测试）
+```
+
+```bash
+docker compose up -d --force-recreate open-webui       # 改了 .env 后重建
 ```
 
 ```bash
@@ -1008,7 +1189,7 @@ docker compose ps
 ```
 
 ```bash
-docker compose logs -f --tail 100 litellm
+cd litellm && docker compose logs -f --tail 100 litellm
 ```
 
 ```bash
@@ -1016,3 +1197,4 @@ docker compose down
 ```
 
 > `docker compose down -v` 会**删除全部数据卷**（会话、数据库、家目录），执行前务必确认已备份。
+

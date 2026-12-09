@@ -1,0 +1,127 @@
+name: litellm
+
+# =====================================================================
+# 公司外联网 —— LiteLLM 服务器
+#
+# Open WebUI(内网)唯一的对外出口。所有外部能力都经它转出去:
+#   /v1/*       模型请求 → UPSTREAM_API_BASE(CLIProxyAPI / 外部大模型)
+#   /docling/*  文档解析 → DOCLING_URL(DGX Spark 上的 Docling)
+#
+# 本目录自成一套:自己的 .env、自己的 PostgreSQL(请求日志、花费统计、key)。
+# 外联网不需要反向连进内网。
+#
+#   cd litellm && cp .env.example .env   # 填值
+#   docker compose up -d
+# =====================================================================
+
+services:
+  # ===================================================================
+  # PostgreSQL —— LiteLLM 专用库
+  # 请求日志(含对话原文,见 config.yaml store_prompts_in_spend_logs)、
+  # 花费统计、虚拟 key、用户归属都在这里。
+  # 用与内网相同的镜像:PG 版本一致,迁移与升级只需跟一个镜像。
+  # ===================================================================
+  litellm-postgres:
+    image: pgvector/pgvector:0.8.7-pg17
+    container_name: litellm-postgres
+    restart: unless-stopped
+
+    environment:
+      - POSTGRES_USER=litellm
+      - POSTGRES_PASSWORD=${LITELLM_POSTGRES_PASSWORD:?LITELLM_POSTGRES_PASSWORD 必须在 litellm/.env 里设置}
+      - POSTGRES_DB=litellm
+
+    # 不发布端口,只有本 compose 内的 litellm 能连
+    expose:
+      - "5432"
+
+    volumes:
+      - litellm-postgres-data:/var/lib/postgresql/data
+
+    networks:
+      - litellm-net
+
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U litellm -d litellm"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ===================================================================
+  # LiteLLM —— 模型网关
+  # 统一模型列表、用户归属、请求日志、花费统计,并透传 Docling。
+  #
+  # 2026-12-07 起不启用任何 guardrail:原先的 sensitive-data-mask 脱敏与
+  # content-guard 审查已移除,恢复方法见 README"审查层已停用"一节。
+  # ===================================================================
+  litellm:
+    # 正式 release(格式 vX.Y.Z)。勿用 main-latest:那是主分支构建,夹在两个稳定版之间
+    image: ghcr.io/berriai/litellm:v1.108.26
+    container_name: litellm
+    restart: unless-stopped
+
+    depends_on:
+      litellm-postgres:
+        condition: service_healthy
+
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+
+    environment:
+      # 上游 API(公司外部)。任何 OpenAI 兼容端点均可;
+      # config.yaml 里的 os.environ/UPSTREAM_* 从这两个变量取值。
+      - UPSTREAM_API_BASE=${UPSTREAM_API_BASE:?UPSTREAM_API_BASE 必须在 litellm/.env 里设置}
+      - UPSTREAM_API_KEY=${UPSTREAM_API_KEY:?UPSTREAM_API_KEY 必须在 litellm/.env 里设置}
+      # master key:/ui 登录密钥,也用于校验入站请求
+      - LITELLM_MASTER_KEY=${LITELLM_MASTER_KEY:?LITELLM_MASTER_KEY 必须在 litellm/.env 里设置}
+      # Docling 地址与 key(config.yaml 的 pass_through_endpoints 读取)
+      - DOCLING_URL=${DOCLING_URL:?DOCLING_URL 必须在 litellm/.env 里设置}
+      - DOCLING_API_KEY=${DOCLING_API_KEY:?DOCLING_API_KEY 必须在 litellm/.env 里设置}
+      - DATABASE_URL=postgresql://litellm:${LITELLM_POSTGRES_PASSWORD}@litellm-postgres:5432/litellm
+      # 允许在 UI 里增删模型并存库(否则模型只读取自 config.yaml)
+      - STORE_MODEL_IN_DB=true
+
+    ports:
+      # 本地测试只绑 127.0.0.1,内网的 open-webui 经 host.docker.internal 访问。
+      # 生产改 LITELLM_BIND_ADDR=0.0.0.0,并用防火墙只放行内网 Open WebUI 服务器。
+      - "${LITELLM_BIND_ADDR:-127.0.0.1}:${LITELLM_PORT:-4000}:4000"
+
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+
+    extra_hosts:
+      # 本地测试时上游(CLIProxyAPI)和 Docling 都在宿主机上;Linux 需要这一行
+      - "host.docker.internal:host-gateway"
+
+    networks:
+      - litellm-net
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:4000/health/liveliness',timeout=5).status==200 else 1)"
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  litellm-net:
+    name: litellm-net
+    driver: bridge
+
+volumes:
+  litellm-postgres-data:
+    name: litellm-postgres-data
