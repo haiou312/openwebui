@@ -55,8 +55,8 @@
 
 | 位置 | 目录 | 服务 | 镜像 |
 |---|---|---|---|
-| 公司内网服务器 | 仓库根目录 | open-webui | `ghcr.io/open-webui/open-webui:v0.13.5` |
-| | | open-terminal | `ghcr.io/open-webui/open-terminal:0.18.9` |
+| 公司内网服务器 | 仓库根目录 | open-webui | `ghcr.io/open-webui/open-webui:v0.14.0` |
+| | | open-terminal | `ghcr.io/open-webui/open-terminal:0.19.0` |
 | | | postgres | `pgvector/pgvector:0.8.7-pg17` |
 | 外联网 · LiteLLM 服务器 | `litellm/` | litellm | `ghcr.io/berriai/litellm:v1.108.26` |
 | | | litellm-postgres | `pgvector/pgvector:0.8.7-pg17` |
@@ -674,6 +674,7 @@ docker compose up -d --no-deps --force-recreate open-terminal
 | `DOCLING_SERVER_URL` | `${LITELLM_BASE_URL}/docling` | compose 拼出，经 LiteLLM 透传 |
 | `DOCLING_API_KEY` | `${LITELLM_API_KEY}` | compose 拼出，由 LiteLLM 校验 |
 | `DOCLING_PARAMS` | `{"ocr_engine":"rapidocr"}` | 内网 `.env`。扫描件 OCR 用 RapidOCR（中英文）——docling 默认的 OCR 语言里没有中文 |
+| `DOCLING_API_TIMEOUT` | 未设（默认 `300` 秒） | v0.14.0 起，Open WebUI 等一份文档最多 5 分钟，超时就放弃。DGX Spark 上用 GPU 一般碰不到；CPU 处理几百页的扫描件可能超时。升级到 v0.14.0 时已把 `300` 写进库（键 `rag.docling_api_timeout`），之后要改去管理面板，设 `0` 表示一直等 |
 
 这几项都是 **PersistentConfig**：只在数据库没有对应键时播种，之后以管理面板 Admin → Settings → Documents 为准（改地址的方法见 6.3）。
 
@@ -807,9 +808,9 @@ ORDER BY "startTime" DESC LIMIT 20;
 
 | 组件 | 标签示例 | 修改位置 | 最新 release |
 |---|---|---|---|
-| open-webui | `v0.13.5` | `.env` 的 `WEBUI_DOCKER_TAG` | github.com/open-webui/open-webui/releases |
+| open-webui | `v0.14.0` | `.env` 的 `WEBUI_DOCKER_TAG` | github.com/open-webui/open-webui/releases |
 | litellm | `v1.108.26` | `litellm/docker-compose.yml` | github.com/BerriAI/litellm/releases（跟 `1.108.x` LTS 线，release 名带 `(LTS)`；跳过 `-rc` / `-dev`） |
-| open-terminal | `0.18.9`（镜像标签**不带 v**；GitHub 标签从 0.14.1 起写作 `v0.14.1`） | `docker-compose.yml` | github.com/open-webui/open-terminal/releases |
+| open-terminal | `0.19.0`（镜像标签**不带 v**；GitHub 标签从 0.14.1 起写作 `v0.14.1`） | `docker-compose.yml` | github.com/open-webui/open-terminal/releases |
 | pgvector | `0.8.7-pg17` | `docker-compose.yml` 与 `litellm/docker-compose.yml`（两处保持一致） | github.com/pgvector/pgvector 的 CHANGELOG.md |
 | docling | `v1.41.0`（带 v） | `docling/docker-compose.yml`（cu130 镜像）与 `docker-compose.cpu.yml`（本地 CPU 镜像），两处同版本 | github.com/docling-project/docling-serve/releases |
 | docling-gateway | `1.0.0`（自己的版本号，改了网关代码就加一） | `docling/docker-compose.yml` 的 `image:` | —— |

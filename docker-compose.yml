@@ -56,7 +56,7 @@ services:
   # ===================================================================
   open-terminal:
     # 正式 release,标签【不带 v】;latest 常指向未发布提交
-    image: ghcr.io/open-webui/open-terminal:0.18.9
+    image: ghcr.io/open-webui/open-terminal:0.19.0
     container_name: open-terminal
     restart: unless-stopped
 
@@ -100,7 +100,7 @@ services:
   # Open WebUI
   # ===================================================================
   open-webui:
-    image: ghcr.io/open-webui/open-webui:${WEBUI_DOCKER_TAG:-v0.13.5}
+    image: ghcr.io/open-webui/open-webui:${WEBUI_DOCKER_TAG:-v0.14.0}
     container_name: open-webui
     restart: unless-stopped
 
