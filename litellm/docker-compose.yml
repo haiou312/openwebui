@@ -4,10 +4,12 @@ name: litellm
 # 公司外联网 —— LiteLLM 服务器
 #
 # Open WebUI(内网)唯一的对外出口。所有外部能力都经它转出去:
-#   /v1/*       模型请求 → UPSTREAM_API_BASE(CLIProxyAPI / 外部大模型)
-#   /docling/*  文档解析 → DOCLING_URL(DGX Spark 上的 Docling)
+#   /v1/*       模型请求 → 外部大模型(CLIProxyAPI 等)、DGX Spark 上的 Qwen
+#   /docling/*  文档解析 → DGX Spark 上的 Docling
+# 模型和 /docling 透传都在 /ui 里添加,存在下面的 PostgreSQL 里(README「步骤 2」);
+# 本文件和 config.yaml 里不写上游地址与密钥。
 #
-# 本目录自成一套:自己的 .env、自己的 PostgreSQL(请求日志、花费统计、key)。
+# 本目录自成一套:自己的 .env、自己的 PostgreSQL(模型与透传设置、请求日志、花费统计、key)。
 # 外联网不需要反向连进内网。
 #
 #   cd litellm && cp .env.example .env   # 填值
@@ -17,8 +19,10 @@ name: litellm
 services:
   # ===================================================================
   # PostgreSQL —— LiteLLM 专用库
-  # 请求日志(含对话原文,见 config.yaml store_prompts_in_spend_logs)、
-  # 花费统计、虚拟 key、用户归属都在这里。
+  # UI 里加的模型与透传端点、请求日志(含对话原文,见 config.yaml
+  # store_prompts_in_spend_logs)、花费统计、虚拟 key、用户归属都在这里。
+  # 备份 volume litellm-postgres-data(连同 LITELLM_SALT_KEY);
+  # 不要用 docker compose down -v,-v 会把这个 volume 一起删掉。
   # 用与内网相同的镜像:PG 版本一致,迁移与升级只需跟一个镜像。
   # ===================================================================
   litellm-postgres:
@@ -74,17 +78,13 @@ services:
     command: ["--config", "/app/config.yaml", "--port", "4000"]
 
     environment:
-      # 上游 API(公司外部)。任何 OpenAI 兼容端点均可;
-      # config.yaml 里的 os.environ/UPSTREAM_* 从这两个变量取值。
-      - UPSTREAM_API_BASE=${UPSTREAM_API_BASE:?UPSTREAM_API_BASE 必须在 litellm/.env 里设置}
-      - UPSTREAM_API_KEY=${UPSTREAM_API_KEY:?UPSTREAM_API_KEY 必须在 litellm/.env 里设置}
-      # master key:/ui 登录密钥,也用于校验入站请求
+      # master key:/ui 登录密钥,也用于校验入站请求。可以随时更换
       - LITELLM_MASTER_KEY=${LITELLM_MASTER_KEY:?LITELLM_MASTER_KEY 必须在 litellm/.env 里设置}
-      # Docling 地址与 key(config.yaml 的 pass_through_endpoints 读取)
-      - DOCLING_URL=${DOCLING_URL:?DOCLING_URL 必须在 litellm/.env 里设置}
-      - DOCLING_API_KEY=${DOCLING_API_KEY:?DOCLING_API_KEY 必须在 litellm/.env 里设置}
+      # 加密 UI 里填入、存进数据库的模型 API key。不设时 LiteLLM 会改用 master key 加密,
+      # 那样以后一换 master key,库里的 key 就全解不开了。加第一个模型前设好,之后不要改、不要丢
+      - LITELLM_SALT_KEY=${LITELLM_SALT_KEY:?LITELLM_SALT_KEY 必须在 litellm/.env 里设置}
       - DATABASE_URL=postgresql://litellm:${LITELLM_POSTGRES_PASSWORD}@litellm-postgres:5432/litellm
-      # 允许在 UI 里增删模型并存库(否则模型只读取自 config.yaml)
+      # 模型与透传在 UI 里增删并存库(config.yaml 不列模型)
       - STORE_MODEL_IN_DB=true
 
     ports:
@@ -96,7 +96,8 @@ services:
       - ./config.yaml:/app/config.yaml:ro
 
     extra_hosts:
-      # 本地测试时上游(CLIProxyAPI)和 Docling 都在宿主机上;Linux 需要这一行
+      # 本地测试时上游(CLIProxyAPI)和 Docling 都在宿主机上,UI 里地址填 host.docker.internal;
+      # Linux 需要这一行
       - "host.docker.internal:host-gateway"
 
     networks:

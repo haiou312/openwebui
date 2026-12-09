@@ -96,7 +96,7 @@
 | `docling` | `docling/` | `127.0.0.1:5001`（docling-gateway） | litellm 经 `http://host.docker.internal:5001` |
 | `cliproxyapi` | `cliproxyapi/` | `127.0.0.1:8317` | litellm 经 `http://host.docker.internal:8317/v1` |
 
-生产上只需把这几个地址换成真实的服务器地址——内网 `.env` 的 `LITELLM_BASE_URL`、`litellm/.env` 的 `DOCLING_URL` 与 `UPSTREAM_API_BASE`，服务定义不用改。
+生产上只需把这几个地址换成真实的服务器地址——内网 `.env` 的 `LITELLM_BASE_URL`，以及 LiteLLM `/ui` 里模型的 API Base 与 `/docling` 透传的 Target，服务定义不用改。
 
 > 上游**不写进任何 compose、不接入任何内部网络**。LiteLLM 通过网络地址访问它，与访问 OpenRouter 在架构上完全同构。本地用 CLIProxyAPI 模拟时它照样是外部服务：独立启停，`docker compose down`、`up -d --remove-orphans` 怎么折腾其它项目都波及不到它。
 
@@ -170,11 +170,11 @@ Open WebUI 只认识 LiteLLM 一个地址、一个 key，模型和 Docling 都�
 
 正确做法是 `general_settings.user_header_mappings`，在**鉴权阶段**就解析请求头，早于日志快照。
 
-### 2.8 为什么模型列表显式罗列而不用通配符
+### 2.8 为什么模型逐个添加而不用通配符
 
 用 `"*"` 会让 `/v1/models` 返回 **LiteLLM 内置的 OpenAI 模型清单**，而不是上游实际可用的模型，Open WebUI 里会显示一堆用不了的名字。
 
-上游新增模型时，在 `model_list` 里补一条即可（用 YAML 锚点复用连接参数，地址与密钥都从环境变量注入）。
+模型在 LiteLLM 的 `/ui` 里逐个添加，存进 `litellm-postgres`（`STORE_MODEL_IN_DB=true`），`config.yaml` 不列模型。上游新增模型时，在 UI 里加一条；上游下架的，在 UI 里删掉（见 9.17）。
 
 ### 2.9 为什么关系数据和向量数据共用一个库
 
@@ -189,7 +189,7 @@ LiteLLM 的库**不在这里**：它跟着 LiteLLM 放在外联网（`litellm/do
 1. **误导使用者**——别人拿到项目想接自己的 OpenAI key，却发现部署步骤里有一堆与他无关的供应商配置
 2. **绑死架构**——换供应商变成改编排文件，而不是改一行配置
 
-现在的做法是把上游地址收敛成 `litellm/.env` 里的两个变量，`litellm/config.yaml` 通过 `os.environ/UPSTREAM_*` 读取。**换供应商不需要动任何服务定义。**
+现在的做法是上游地址与密钥都不进文件：在 LiteLLM 的 `/ui` 里添加模型时填写，存进 `litellm-postgres`，密钥用 `LITELLM_SALT_KEY` 加密。**换供应商不需要动任何服务定义和配置文件。**
 
 ### 2.11 为什么知识库的文档提取交给 Docling
 
@@ -210,7 +210,7 @@ Docling 还会把文档标题转成 `#` / `##` 层级、保留超链接，每份
 
 ### 2.12 为什么 Docling 也经 LiteLLM 转发
 
-Docling 跑在外联网的 DGX Spark 上。让 Open WebUI 直连它，内网就要多开一个出口、多管一个密钥。LiteLLM 的**透传端点**（`pass_through_endpoints`）可以把 `/docling/*` 原样转给 Docling，Open WebUI 的 Docling 地址写成 `<LiteLLM 地址>/docling` 就够了。
+Docling 跑在外联网的 DGX Spark 上。让 Open WebUI 直连它，内网就要多开一个出口、多管一个密钥。LiteLLM 的**透传端点**（pass-through endpoint，在 `/ui` 里添加，填法见步骤 2）可以把 `/docling/*` 原样转给 Docling，Open WebUI 的 Docling 地址写成 `<LiteLLM 地址>/docling` 就够了。
 
 以下细节都在 LiteLLM v1.108.26 上实测过：
 
@@ -261,7 +261,7 @@ OFD 是国标 GB/T 33190 的版式文档格式，数电发票、电子证照、�
 │
 ├── litellm/                    外联网 · LiteLLM 服务器
 │   ├── docker-compose.yml      litellm + litellm-postgres
-│   ├── config.yaml             模型列表、用户映射、日志策略、Docling 透传
+│   ├── config.yaml             用户映射、日志策略（模型与 Docling 透传在 /ui 里加，存库）
 │   ├── .env                    真实配置与密钥（已排除）
 │   └── .env.example            配置模板
 │
@@ -366,14 +366,12 @@ cd litellm && cp .env.example .env
 
 | 变量 | 值 |
 |---|---|
-| `LITELLM_MASTER_KEY` | `openssl rand -hex 24`。/ui 登录密码，也用于校验入站请求 |
+| `LITELLM_MASTER_KEY` | `openssl rand -hex 24`。/ui 登录密码，也用于校验入站请求。可以随时更换 |
+| `LITELLM_SALT_KEY` | `openssl rand -hex 24`。加密 UI 里填入、存进数据库的模型 API key。**在 UI 里加第一个模型之前设好，之后永远不改、不丢**：改了或丢了，库里的 key 全部解不开，只能逐个重填。不设时 LiteLLM 会改用 master key 加密，以后就不能再换 master key，所以 compose 把它设为必填 |
 | `LITELLM_POSTGRES_PASSWORD` | `openssl rand -hex 24`。LiteLLM 专用库的密码 |
-| `UPSTREAM_API_BASE` / `UPSTREAM_API_KEY` | 上游模型服务的地址与密钥 |
-| `DOCLING_URL` | `http://<DGX Spark 地址>:5001`；本地 `http://host.docker.internal:5001` |
-| `DOCLING_API_KEY` | 与步骤 1 相同 |
 | `LITELLM_BIND_ADDR` | 生产 `0.0.0.0`，并用防火墙只放行内网 Open WebUI 服务器；本地 `127.0.0.1` |
 
-核对模型列表：查询上游实际可用的模型，同步到 `config.yaml` 的 `model_list`（格式见 6.4）。`/v1/models` 列出不代表能调用，要发一次真实请求（见 9.17）。
+上游模型、Qwen 和 Docling 的地址与密钥都不在 `.env` 里，启动后在 `/ui` 里添加（见下文）。
 
 ```bash
 docker compose up -d
@@ -386,6 +384,32 @@ docker compose ps
 ```
 
 > `config.yaml` 的 `master_key` 写的是 `os.environ/LITELLM_MASTER_KEY`——从 `.env` 注入，不要在那里填明文。
+
+#### 在 /ui 里添加模型与 Docling 透传
+
+浏览器打开 `http://<LiteLLM 地址>:4000/ui`，用户名 `admin`，密码是 `LITELLM_MASTER_KEY`。在这里加的内容存进 `litellm-postgres`（volume `litellm-postgres-data`），重启、重建容器都不会丢。下面的字段名按 LiteLLM 的配置项写，v1.108.26 界面上的叫法可能略有不同。
+
+**模型**（Models → Add Model，供应商选 OpenAI 兼容端点）：
+
+| 模型 | 对外名称（Public Model Name） | LiteLLM 模型名 | API Base | API Key | 其他 |
+|---|---|---|---|---|---|
+| 上游 GPT | 上游实际可用的模型，逐个加，如 `gpt-6-sol` | `openai/gpt-6-sol` | 上游地址；本地 `http://host.docker.internal:8317/v1` | 上游密钥 | — |
+| Qwen3.8-Flash-Next（两台 DGX Spark） | `Qwen3.8-Flash-Next` | `openai/Qwen3.8-Flash-Next`（与 Spark 的 `SERVED_NAME` 一致；`QUANT=int4ar` 时是 `Qwen3.8-Flash-Next-INT4-AR`） | `http://<DGX Spark 局域网 IP>:8888/v1`。不要用 `start.sh` 横幅里 169.254 开头的地址，那是两台 Spark 之间的直连链路 | Spark 上 `TENSORFOLD_API_KEY` 的值；Spark 没设 key 时填任意非空字符串 | 超时 1800 秒：256K 提示词的 prefill 约 100 秒才出第一个 token |
+
+不要用 `*` 通配（原因见 2.8）。`/v1/models` 列出不代表能调用，加完每个模型都要发一次真实请求（见 9.17）。
+
+**Docling 透传**（Pass-Through Endpoints，原因见 2.12）：
+
+| 项 | 值 |
+|---|---|
+| Path | `/docling` |
+| Target | `http://<DGX Spark 地址>:5001`；本地 `http://host.docker.internal:5001` |
+| Headers | `{"X-Api-Key": "<与步骤 1 docling/.env 的 DOCLING_API_KEY 相同>"}`：出站换成 Docling 自己的 key |
+| 包含子路径（include subpath） | 打开：`/docling/v1/...` → `<Target>/v1/...`，异步提交、轮询、取结果都靠它 |
+| 需要鉴权（auth） | 打开：入站要求 LiteLLM key，不开的话任何人都能经 LiteLLM 调 Docling |
+| 超时 | 600 秒（大文件上传与长轮询） |
+
+Headers 里的 Docling key 会存进数据库，按明文对待；这个库本来就存着对话原文（见 10.5），访问权限要管好。
 
 ### 步骤 3：内网 —— Open WebUI + Open Terminal + PostgreSQL
 
@@ -435,13 +459,13 @@ docker compose up -d open-webui
 cd cliproxyapi && cp config.example.yaml config.yaml
 ```
 
-编辑 `config.yaml` 填入 `api-keys`（自行生成，需与 `litellm/.env` 的 `UPSTREAM_API_KEY` 一致）和 `secret-key`（管理面板密码，填明文即可，程序启动时会自动哈希），然后：
+编辑 `config.yaml` 填入 `api-keys`（自行生成，LiteLLM `/ui` 里上游模型的 API Key 填同一个值）和 `secret-key`（管理面板密码，填明文即可，程序启动时会自动哈希），然后：
 
 ```bash
 cd cliproxyapi && docker compose up -d
 ```
 
-首次启动需完成 OAuth 授权：浏览器打开 `http://127.0.0.1:8317`，按提示操作，凭据会写入 `auths/`。`litellm/.env` 里填 `UPSTREAM_API_BASE=http://host.docker.internal:8317/v1`。
+首次启动需完成 OAuth 授权：浏览器打开 `http://127.0.0.1:8317`，按提示操作，凭据会写入 `auths/`。LiteLLM `/ui` 里上游模型的 API Base 填 `http://host.docker.internal:8317/v1`。
 
 > ⚠️ **平台差异**：macOS 的 Docker Desktop 会把绑在 `127.0.0.1` 的端口转发给 `host.docker.internal`，本地测试的这几个地址都能通。**Linux 上不行**——容器经网桥访问宿主机时，环回地址上的端口不可达。在 Linux 上做本地测试，要把各 `.env` 里的 `*_BIND_ADDR` 改成 `0.0.0.0` 或宿主机的网桥地址。
 
@@ -501,33 +525,13 @@ docker exec postgres psql -U openwebui -d openwebui -c "DELETE FROM config WHERE
 docker compose up -d --force-recreate open-webui
 ```
 
-**上游与 Docling 的地址**在外联网的 `litellm/.env`：
-
-```bash
-UPSTREAM_API_BASE=https://api.openai.com/v1    # 任一 OpenAI 兼容端点
-UPSTREAM_API_KEY=<你的上游密钥>
-DOCLING_URL=http://<DGX Spark 地址>:5001
-DOCLING_API_KEY=<与 docling/.env 相同>
-```
+**上游模型、Qwen 与 Docling 的地址和密钥**不在任何 `.env` 里：在外联网 LiteLLM 的 `/ui` 里添加，存进 `litellm-postgres`（填法见步骤 2）。
 
 ### 6.4 `litellm/config.yaml` — 网关配置
 
-**模型列表**用 YAML 锚点复用连接参数：
+**模型列表与 Docling 透传不在这里**：`config.yaml` 没有 `model_list` 和 `pass_through_endpoints`，两者都在 `/ui` 里添加、存进 `litellm-postgres`（填法见步骤 2）。文件里只剩全局设置：`drop_params`、`num_retries`、`master_key`、日志策略和用户映射。
 
-```yaml
-model_list:
-  - model_name: gpt-5.6-sol
-    litellm_params: &upstream          # 定义锚点
-      model: openai/gpt-5.6-sol
-      api_base: os.environ/UPSTREAM_API_BASE   # 从 litellm/.env 注入，不硬编码
-      api_key: os.environ/UPSTREAM_API_KEY
-  - model_name: gpt-6-sol
-    litellm_params:
-      <<: *upstream                    # 复用
-      model: openai/gpt-6-sol
-```
-
-`os.environ/VAR` 是 LiteLLM 的标准密钥引用语法——**密钥不落在配置文件里**，换供应商只改 `.env`。
+`master_key` 用 `os.environ/LITELLM_MASTER_KEY` 引用——`os.environ/VAR` 是 LiteLLM 的标准密钥引用语法，**密钥不落在配置文件里**。
 
 **guardrail 挂载**：
 
@@ -577,19 +581,7 @@ general_settings:
       litellm_user_role: "internal_user"  # → LiteLLM_UserTable
 ```
 
-**Docling 透传**（原因见 2.12）：
-
-```yaml
-general_settings:
-  pass_through_endpoints:
-    - path: "/docling"
-      target: os.environ/DOCLING_URL            # DGX Spark 上的 Docling
-      include_subpath: true                     # /docling/v1/... → <DOCLING_URL>/v1/...
-      auth: true                                # 入站要求 LiteLLM key
-      headers:
-        X-Api-Key: os.environ/DOCLING_API_KEY   # 出站换成 Docling 自己的 key
-      timeout: 600
-```
+**Docling 透传**（原因见 2.12）在 `/ui` 里添加，各项与原先写在配置里的字段一一对应：Path `/docling`、Target（DGX Spark 上的 docling-gateway）、`include_subpath` 打开、`auth` 打开、Headers 里 `X-Api-Key` 换成 Docling 自己的 key、超时 600 秒。
 
 ### 6.5 用户归属机制
 
@@ -891,6 +883,8 @@ docker exec litellm-postgres pg_dumpall -U litellm > backup-litellm-$(date +%F).
 tar czf config-litellm-$(date +%F).tar.gz .env config.yaml
 ```
 
+在 `/ui` 里加的模型和 Docling 透传都在 `litellm-postgres` 里，所以上面的 SQL dump 就包含它们。库里的模型 API key 是用 `.env` 里的 `LITELLM_SALT_KEY` 加密的，**dump 和 `.env` 要一起留**，只有 dump 恢复出来的 key 解不开。不要用 `docker compose down -v`：`-v` 会把 `litellm-postgres-data` 一起删掉。
+
 Docling 和网关无状态，只需留好 `docling/.env`。
 
 ### 8.5 日志
@@ -1154,7 +1148,7 @@ cliproxyapi/auths/        上游 OAuth 凭据
 cliproxyapi/logs/         运行日志
 ```
 
-`litellm/config.yaml` 的上游凭据和 `master_key` 都用 `os.environ/` 引用，文件本身不含密钥，可以进版本库。
+`litellm/config.yaml` 只有 `master_key` 一处密钥，用 `os.environ/` 引用，文件本身不含密钥，可以进版本库。上游、Qwen 与 Docling 的密钥在 `/ui` 里填，存在 `litellm-postgres` 里（模型 key 用 `LITELLM_SALT_KEY` 加密）。
 
 ### 10.5 对话原文入库
 

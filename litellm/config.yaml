@@ -6,65 +6,13 @@
 # 又依赖工具调用,两者冲突。LiteLLM 本职是 LLM 网关,流式+工具是基本能力。
 # =====================================================================
 
-# 显式列出上游提供的模型。
-# 不用通配符 "*" —— 那样 /v1/models 会返回 LiteLLM 内置的 OpenAI 模型清单
-# 而不是上游实际可用的模型,Open WebUI 里会显示一堆用不了的名字。
-# 上游新增模型时,在这里补一条即可(格式完全一样)。
-# 注意:上游(cli-proxy-api)的模型目录来自远程 GitHub,启动时与每 3 小时刷新,
-# 模型会【无预警地增减】。2026-09-17 gpt-5.4 / gpt-5.4-mini / gpt-5.3-codex-spark
-# 被移除,此处若仍列出,用户选到就是 400。核对命令:
-#   docker exec litellm python -c "import os,httpx;print([m['id'] for m in httpx.get(os.environ['UPSTREAM_API_BASE']+'/models',headers={'Authorization':'Bearer '+os.environ['UPSTREAM_API_KEY']}).json()['data']])"
-model_list:
-  # gpt-5.5 已于 2026-10-15 移除:OpenAI 不再允许经 ChatGPT 账号的 Codex 调用它。
-  # 上游 /v1/models 仍然列出它,但实际调用返回 503
-  # ("not supported when using Codex with a ChatGPT account")—— 目录列出 ≠ 可用。
-  - model_name: gpt-5.6-sol
-    litellm_params: &upstream
-      model: openai/gpt-5.6-sol
-      # 上游地址与密钥从环境变量注入,不硬编码 ——
-      # 换供应商(OpenAI / Azure / vLLM / 自建代理)只需改 .env
-      api_base: os.environ/UPSTREAM_API_BASE
-      api_key: os.environ/UPSTREAM_API_KEY
-  - model_name: gpt-5.6-terra
-    litellm_params:
-      <<: *upstream
-      model: openai/gpt-5.6-terra
-  - model_name: gpt-5.6-luna
-    litellm_params:
-      <<: *upstream
-      model: openai/gpt-5.6-luna
-  - model_name: gpt-6-astra
-    litellm_params:
-      <<: *upstream
-      model: openai/gpt-6-astra
-  - model_name: gpt-6-luna
-    litellm_params:
-      <<: *upstream
-      model: openai/gpt-6-luna
-  - model_name: gpt-6-sol
-    litellm_params:
-      <<: *upstream
-      model: openai/gpt-6-sol
-  - model_name: gpt-6.1-sol
-    litellm_params:
-      <<: *upstream
-      model: openai/gpt-6.1-sol
-  - model_name: gpt-6.1-terra
-    litellm_params:
-      <<: *upstream
-      model: openai/gpt-6.1-terra
-  - model_name: gpt-6.2-sol
-    litellm_params:
-      <<: *upstream
-      model: openai/gpt-6.2-sol
-  - model_name: gpt-6.2-astra
-    litellm_params:
-      <<: *upstream
-      model: openai/gpt-6.2-astra
-  - model_name: codex-auto-review
-    litellm_params:
-      <<: *upstream
-      model: openai/codex-auto-review
+# 模型和透传端点都不写在这里,统一在管理界面 http://<LiteLLM 地址>:4000/ui 里添加:
+#   Models               上游 GPT 模型、DGX Spark 上的 Qwen3.8-Flash-Next
+#   Pass-Through         /docling → DGX Spark 上的 docling-gateway(:5001)
+# docker-compose.yml 设了 STORE_MODEL_IN_DB=true,UI 里加的内容存进 litellm-postgres
+# (volume litellm-postgres-data),重启、重建容器都不会丢。
+# 模型的 API key 用 LITELLM_SALT_KEY 加密后入库:加第一个模型前设好,之后不要改。
+# 各项该填什么见 README「步骤 2」。
 
 # guardrails:2026-12-07 起全部移除(内网部署,不做脱敏与内容审查)。
 # 原配置(sensitive-data-mask 正则脱敏 + content-guard 审查模型判定)见提交 71cd114,
@@ -99,22 +47,3 @@ general_settings:
       litellm_user_role: "customer"
     - header_name: "X-OpenWebUI-User-Id"
       litellm_user_role: "internal_user"
-
-  # Docling 文档解析经 LiteLLM 透传:Open WebUI 只认 LiteLLM 一个地址。
-  #   Open WebUI 的 DOCLING_SERVER_URL = <LiteLLM 地址>/docling
-  #   /docling/v1/convert/file/async → <DOCLING_URL>/v1/convert/file/async(子路径原样转发)
-  # 鉴权两段:
-  #   入站:auth: true,要求带 LiteLLM key。Open WebUI 把 DOCLING_API_KEY 放在
-  #         X-Api-Key 头里发,LiteLLM 认这个头,所以那边填 LiteLLM key 即可。
-  #   出站:forward_headers 默认关闭,入站的 LiteLLM key 不会转给 Docling;
-  #         这里换成 Docling 自己的 key。
-  # 文件上传(multipart)里重复的表单字段(to_formats=md、to_formats=json)会全部保留。
-  pass_through_endpoints:
-    - path: "/docling"
-      target: os.environ/DOCLING_URL
-      include_subpath: true
-      auth: true
-      headers:
-        X-Api-Key: os.environ/DOCLING_API_KEY
-      # 大文件上传与长轮询留足时间(秒)
-      timeout: 600
