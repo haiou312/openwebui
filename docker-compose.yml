@@ -76,6 +76,16 @@ services:
       - OPEN_TERMINAL_ENABLE_BROWSER=false
       - OPEN_TERMINAL_ENABLE_DESKTOP=false
       # 0.15 起镜像自带思源中日韩字体,不再需要 OPEN_TERMINAL_PACKAGES 启动时安装。
+      # 每次启动时给所有用户预装的 pip 包(从 Nexus 装进系统),留空 = 不预装
+      - OPEN_TERMINAL_PIP_PACKAGES=${OPEN_TERMINAL_PIP_PACKAGES:-}
+
+    # pip / uv 只从内网 Nexus 下载(见文件末尾的 configs)。
+    # 必须用文件:多用户模式下命令经 sudo 执行,PIP_INDEX_URL 这类环境变量会被清掉。
+    configs:
+      - source: pip-conf
+        target: /etc/pip.conf
+      - source: uv-toml
+        target: /etc/uv/uv.toml
 
     ports:
       # 只绑 127.0.0.1。open-webui 走 ai-net 内网直连,不经过这里。
@@ -137,6 +147,12 @@ services:
       # 旧名 TERMINAL_SERVER_CONNECTIONS 仍作为回退读取;库里的旧键升级时自动改名。
       - 'TERMINAL_SERVER_CONNECTIONS=[{"id":"open-terminal","name":"Open Terminal","url":"http://open-terminal:8000","auth_type":"bearer","key":"${OPEN_TERMINAL_API_KEY}","path":"/openapi.json","enabled":true}]'
 
+    # pip 只从内网 Nexus 下载(见文件末尾的 configs):
+    # 管理员添加的工具/函数声明了 requirements 时,Open WebUI 调 pip 按需安装。
+    configs:
+      - source: pip-conf
+        target: /etc/pip.conf
+
     volumes:
       # 数据库、上传文件、向量库、头像等全部持久化在这个卷里
       - open-webui-data:/app/backend/data
@@ -178,3 +194,23 @@ volumes:
     name: open-terminal-home
   postgres-data:
     name: postgres-data
+
+# =====================================================================
+# Python 包源:open-webui 与 open-terminal 的 pip(open-terminal 还有 uv)
+# 只从内网 Nexus 下载。地址只在 .env 里写一次(NEXUS_PIP_INDEX_URL /
+# NEXUS_PIP_TRUSTED_HOST),compose 据此生成配置文件,直接写进容器,
+# 不在宿主机落地文件。没填时回落到公网 PyPI,仅供本地测试。
+# 需要 docker compose ≥ 2.23.1。改了地址后,普通的 up -d 检测不到配置内容变化,
+# 要强制重建才生效:docker compose up -d --force-recreate open-webui open-terminal
+# =====================================================================
+configs:
+  pip-conf:
+    content: |
+      [global]
+      index-url = ${NEXUS_PIP_INDEX_URL:-https://pypi.org/simple}
+      trusted-host = ${NEXUS_PIP_TRUSTED_HOST:-}
+  uv-toml:
+    content: |
+      [[index]]
+      url = "${NEXUS_PIP_INDEX_URL:-https://pypi.org/simple}"
+      default = true

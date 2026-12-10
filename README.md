@@ -82,6 +82,7 @@
 | 内网 Open WebUI | 外联网 LiteLLM | 4000 | 模型请求 `/v1/*`、文档解析 `/docling/*` |
 | 外联网 LiteLLM | DGX Spark docling-gateway | 5001 | 文档解析（网关再转给同机的 Docling） |
 | 外联网 LiteLLM | 外部模型服务 | 视上游而定 | 模型请求 |
+| 内网 Open WebUI、Open Terminal | 内网 Nexus | 视 Nexus 而定（常见 8081） | 下载 Python 包（pip / uv），见 6.9 |
 
 外联网**不需要反向连进内网**：LiteLLM 的库跟着 LiteLLM 放在外联网，Open WebUI 的库留在内网。
 
@@ -244,13 +245,30 @@ OFD 是国标 GB/T 33190 的版式文档格式，数电发票、电子证照、�
 
 > **许可证**：easyofd 本身是 Apache-2.0，但它依赖的 PyMuPDF 是 **AGPL-3.0**（或付费商业许可）。网关只在公司内部使用时一般没问题；如果要把网关镜像分发出去，或通过网络向公司外部提供这个服务，先找法务确认。
 
+### 2.14 为什么 pip 源统一指向内网 Nexus，而且用配置文件
+
+内网服务器上不了外网，但有内网 Nexus 代理 PyPI，里面的包都经过验证。两个服务都可能要装 Python 包：
+
+- **Open WebUI**：管理员添加的工具、函数在代码开头写了 `requirements:` 时，调 pip 安装
+- **Open Terminal**：AI 在终端里 `pip install` 或 `uv run --with`
+
+做法：Nexus 地址只在 `.env` 里写一次（`NEXUS_PIP_INDEX_URL` / `NEXUS_PIP_TRUSTED_HOST`），compose 的 `configs` 据此生成 `/etc/pip.conf` 和 `/etc/uv/uv.toml`，写进两个容器。
+
+- **为什么不用 `PIP_INDEX_URL` 环境变量**：Open Terminal 多用户模式下，每条命令都经 `sudo -u <用户>` 执行，sudo 会清掉环境变量，AI 终端里的 pip 照样连公网（见 9.21）。系统级配置文件对所有用户都生效，启动时 `sudo pip` 的预装也读得到
+- **为什么不用 Open WebUI 的 `PIP_PACKAGE_INDEX_OPTIONS`**：它只管 Open WebUI 自己，Open Terminal 还得另配一套。两个容器共用一份 pip.conf，地址只有一个来源
+- **为什么不用 `OFFLINE_MODE=true`**：它会连带跳过 Open WebUI 的所有 pip 安装（见 9.22）。改为单独关掉访问 HuggingFace、GitHub 的几项
+- **为什么不限制 Open Terminal 出网**：Nexus 里的包都验证过，AI 能装什么由 Nexus 决定。需要时可以用 `OPEN_TERMINAL_ALLOWED_DOMAINS` 限制出网，但必须同时加 `cap_add: NET_ADMIN`，否则容器启动时设置防火墙失败、直接退出（实测退出码 4）
+- **配置写进容器，不挂载宿主机文件**：不会遇到 9.20 那种切换分支后读不到挂载文件的问题；代价是改了地址要强制重建（见 9.23）
+
+Open WebUI 自带的代码解释器（Pyodide）保留，但它在**用户浏览器**里运行，不能从 Nexus 装包，只能用自带的约 40 个包（numpy、pandas、matplotlib、openpyxl、python-docx 等）；Open WebUI 给模型的提示词里也写明了不要在里面装包。需要别的包时，让 AI 在 Open Terminal 里跑代码。
+
 ---
 
 ## 3. 项目结构
 
 ```
 .
-├── docker-compose.yml          内网服务器：open-webui + open-terminal + postgres
+├── docker-compose.yml          内网服务器：open-webui + open-terminal + postgres，以及 pip 源配置（configs）
 ├── .env                        内网的真实配置与密钥（已被 .gitignore 排除）
 ├── .env.example                内网配置模板
 ├── .gitignore                  排除密钥与凭据
@@ -298,15 +316,17 @@ Docling 和网关都无状态，不需要数据卷。
 
 ## 4. 前置要求
 
-- 三处机器都要 **Docker** 与 **Docker Compose v2**（`docker compose` 而非 `docker-compose`）
-- **内网服务器**：磁盘 10GB 以上；能访问外联网 LiteLLM 的 4000 端口
+- 三处机器都要 **Docker** 与 **Docker Compose v2**（`docker compose` 而非 `docker-compose`）；内网服务器的 compose 要 **2.23.1 以上**（pip 源配置用到 `configs` 的 `content`，用 `docker compose version` 查看）
+- **内网服务器**：磁盘 10GB 以上；能访问外联网 LiteLLM 的 4000 端口，以及内网 Nexus
 - **外联网 LiteLLM 服务器**：能访问外部模型服务，以及 DGX Spark 的 5001 端口
 - **DGX Spark**：NVIDIA Container Toolkit（DGX OS 自带）
 - **一个 OpenAI 兼容的上游端点及其密钥**，提供 `/v1/chat/completions` 与 `/v1/models`。OpenAI 官方、OpenRouter、Azure OpenAI、自建 vLLM、CLIProxyAPI 都可以——填 URL 即可
 
 本地测试时四个 compose 项目都在同一台机器上（见第 1 节「本地测试环境」）。除此之外无需安装 Python 或任何其它运行时——全部在容器内。
 
-> 内网服务器若不能上外网：Open WebUI 的本地嵌入模型和语音识别模型首次使用时要从 HuggingFace 下载，需提前把 `open-webui-data` 卷里的 `cache/` 拷过去。另外，联网搜索、网页抓取和 Open Terminal 里的 `pip install` 等会直接访问外网，不经过 LiteLLM。
+> 内网服务器不能上外网也没关系：Open WebUI 的嵌入模型、语音识别模型和 tiktoken 编码都打包在镜像里，`.env` 的 `HF_HUB_OFFLINE=1` 等几项让它不再访问 HuggingFace（实测断网启动约 15 秒、嵌入可用）；pip 和 uv 只从内网 Nexus 下载（见 6.9）。联网搜索、网页抓取仍会直接访问外网，不经过 LiteLLM。
+>
+> 离线服务器拉不了镜像时，在能上网的机器上把 3 个镜像存成 tar（注意要 `linux/amd64`），拷过去 `docker load -i`。
 
 ---
 
@@ -426,8 +446,10 @@ cp .env.example .env
 | `OPEN_TERMINAL_API_KEY` | `openssl rand -hex 24` | Open WebUI 访问 Open Terminal 的凭据 |
 | `LITELLM_BASE_URL` | `http://<外联网 LiteLLM 地址>:4000`；本地 `http://host.docker.internal:4000` | 唯一的对外出口 |
 | `LITELLM_API_KEY` | 步骤 2 的 `LITELLM_MASTER_KEY`，或在 LiteLLM /ui 里另发的虚拟 key | 模型和 Docling 共用 |
+| `NEXUS_PIP_INDEX_URL` | `http://<nexus 域名>:8081/repository/<pypi 仓库名>/simple` | pip / uv 的唯一来源（见 6.9）。本地测试可删掉这行，用公网 PyPI |
+| `NEXUS_PIP_TRUSTED_HOST` | `<nexus 域名>`；https 且证书受信任时留空 | Nexus 是 http 或自签证书时必填 |
 
-compose 用这两项拼出 `OPENAI_API_BASE_URL=<LITELLM_BASE_URL>/v1` 和 `DOCLING_SERVER_URL=<LITELLM_BASE_URL>/docling`，key 两处共用，不用在 `.env` 里重复填。
+compose 用 `LITELLM_BASE_URL` 和 `LITELLM_API_KEY` 拼出 `OPENAI_API_BASE_URL=<LITELLM_BASE_URL>/v1` 和 `DOCLING_SERVER_URL=<LITELLM_BASE_URL>/docling`，key 两处共用，不用在 `.env` 里重复填。
 
 ```bash
 docker compose up -d
@@ -692,6 +714,38 @@ OFD 的转换记录在网关日志里，成功一份一行 `OFD → PDF`，失�
 docker logs --since 10m docling-gateway 2>&1 | grep OFD
 ```
 
+### 6.9 Python 包源（Nexus）
+
+Open WebUI 和 Open Terminal 的 pip（Open Terminal 还有 uv）只从内网 Nexus 下载（原因见 2.14）。都在内网 `.env` 里：
+
+| 变量 | 值 | 说明 |
+|---|---|---|
+| `NEXUS_PIP_INDEX_URL` | `http://<nexus 域名>:8081/repository/<pypi 仓库名>/simple` | 结尾的 `/simple` 不能省。不填则用公网 PyPI，只适合本地测试 |
+| `NEXUS_PIP_TRUSTED_HOST` | `<nexus 域名>`（不带端口） | Nexus 是 http 或自签证书时必填，否则 pip 会拒绝这个源；https 且证书受信任时留空 |
+| `OPEN_TERMINAL_PIP_PACKAGES` | 空 | Open Terminal 每次启动时预装、所有用户共用的包，空格分隔，建议钉版本 |
+| `HF_HUB_OFFLINE` | `1` | Open WebUI 不访问 HuggingFace，用镜像里自带的模型 |
+| `RAG_EMBEDDING_MODEL_AUTO_UPDATE`、`RAG_RERANKING_MODEL_AUTO_UPDATE` | `False` | 启动时不检查模型更新 |
+| `ENABLE_VERSION_UPDATE_CHECK` | `False` | 不去 GitHub 查新版本 |
+
+compose 据前两项生成 `/etc/pip.conf`（两个容器）和 `/etc/uv/uv.toml`（Open Terminal），文件权限 `0444`，所有用户可读。
+
+谁会装包、装到哪里：
+
+| 场景 | 什么时候装 | 装到哪里 | 谁能用 | 重建容器后 |
+|---|---|---|---|---|
+| Open WebUI 工具/函数的依赖 | 管理员添加或保存工具/函数时；每次启动补齐 | open-webui 容器的系统目录 | Open WebUI | 启动时自动重装 |
+| AI 在 Open Terminal 里 `pip install` | AI 需要时 | 该用户家目录的 `~/.local` | 只有这个用户 | 还在（家目录在 `open-terminal-home` 卷里） |
+| AI 用 `uv run --with` | AI 需要时 | 该用户的 `~/.cache/uv` | 只有这个用户 | 还在 |
+| `OPEN_TERMINAL_PIP_PACKAGES` | 每次启动 | open-terminal 容器的系统目录 | 所有用户 | 重新从 Nexus 安装 |
+
+- 都是**新增**，不替换镜像里已有的包；只有新包要求别的版本的依赖时，pip 才改那一个
+- AI 在聊天里不能让 Open WebUI 装包；AI 的账户没有 sudo，只能装进自己的家目录
+- Open WebUI 启动时连不上 Nexus：只记日志，照常启动，用到这些依赖的工具可能用不了
+- `OPEN_TERMINAL_PIP_PACKAGES` 里任何一个包装失败，open-terminal 就起不来，所以包名和版本必须在 Nexus 里有
+- pip 提示 `~/.local/bin ... is not on PATH`：包带的命令行工具不在 PATH 上，`import` 不受影响；要用命令行工具时写全路径，或 `python -m <模块>`
+
+本地实测：建一个不能上外网的 Docker 网络，里面用 http 服务按 Nexus 的路径格式模拟 Nexus，compose 的 `configs` 原样照搬。结果：Open WebUI 装工具依赖的函数、AI 用户的 `pip install` 和 `uv run --with`、`OPEN_TERMINAL_PIP_PACKAGES` 预装，都从模拟的 Nexus 下载成功；AI 用户装的包重建容器后还在，别的用户看不到；预装的包所有用户可用。
+
 ---
 
 ## 7. 验证
@@ -762,6 +816,26 @@ curl -s -o /dev/null -w "%{http_code}\n" -H "X-Api-Key: <key>" http://127.0.0.1:
 ```bash
 docker port docling
 ```
+
+### 7.7 pip 源指向 Nexus
+
+两个容器里的配置，期望看到 `.env` 里填的 Nexus 地址：
+
+```bash
+docker exec open-webui pip config list
+```
+
+```bash
+docker exec open-terminal cat /etc/pip.conf /etc/uv/uv.toml
+```
+
+确认连得上 Nexus（只查询，不安装），期望输出一行 `pip (<版本>)`：
+
+```bash
+docker exec open-terminal pip index versions pip 2>/dev/null | head -1
+```
+
+再在聊天里选 Open Terminal，让 AI 装一个镜像里没有的包（比如 `pip install tabulate`），输出里应有 `Looking in indexes: <Nexus 地址>` 和 `Successfully installed`。
 
 ---
 
@@ -1104,6 +1178,34 @@ docker compose restart open-terminal
 
 ```bash
 docker exec litellm sh -c 'cat /app/config.yaml > /dev/null && echo OK'
+```
+
+### 9.21 设了 `PIP_INDEX_URL`，AI 终端里的 pip 还是连公网
+
+**症状**：给 open-terminal 设了 `PIP_INDEX_URL`，`docker exec open-terminal pip config list` 看着没问题，AI 在终端里 `pip install` 却还是去 pypi.org。
+
+**原因**：多用户模式下，Open Terminal 用 `sudo -u <用户> env -- … bash -c <命令>` 执行每条命令，镜像的 sudoers 有 `Defaults env_reset`，容器的环境变量到不了用户的终端。启动时预装用的 `sudo pip install` 也一样。
+
+**解决**：用系统级配置文件 `/etc/pip.conf`（uv 是 `/etc/uv/uv.toml`），compose 已经这样做了（见 6.9）。
+
+### 9.22 开了 `OFFLINE_MODE`，工具的依赖装不上
+
+**症状**：管理员添加的工具或函数报 `ModuleNotFoundError`，日志里有 `Offline mode enabled, skipping installation of requirements.`
+
+**原因**：`OFFLINE_MODE=true` 除了让 HuggingFace 离线、关掉版本检查，还会直接跳过所有 pip 安装（源码 `utils/plugin.py` 的 `install_frontmatter_requirements`）。
+
+**解决**：不设 `OFFLINE_MODE`，改为单独设 `HF_HUB_OFFLINE=1`、`RAG_EMBEDDING_MODEL_AUTO_UPDATE=False`、`RAG_RERANKING_MODEL_AUTO_UPDATE=False`、`ENABLE_VERSION_UPDATE_CHECK=False`（`.env.example` 第 9 节已写好）。
+
+### 9.23 改了 Nexus 地址，`up -d` 之后容器里还是旧地址
+
+**症状**：改了 `.env` 的 `NEXUS_PIP_INDEX_URL`，执行 `docker compose up -d`，输出全是 `Running`，容器里的 `/etc/pip.conf` 没变。
+
+**原因**：compose 的 `configs` 在创建容器时写进去，`up -d` 判断是否重建时不比较配置内容（实测 compose v5.5.1）。
+
+**解决**：强制重建这两个容器（数据都在卷里，不会丢）：
+
+```bash
+docker compose up -d --force-recreate open-webui open-terminal
 ```
 
 ---
