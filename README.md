@@ -80,7 +80,7 @@
 | **litellm-postgres** | LiteLLM 的请求日志（含对话原文）、花费、虚拟 key |
 | **docling-gateway** | Docling 的唯一入口（占 5001 端口）：OFD 先转成 PDF 再交给 Docling，其它请求原样转发；校验 `X-Api-Key` |
 | **docling** | 知识库文档提取：Word / Excel / PPT / PDF / ODF（odt、ods、odp）→ Markdown，表格保留。只在 `docling-net` 内部可达 |
-| **retrieval-proxy** | master 上的 nginx：嵌入、重排序的唯一入口（占 5002、5003），经直连链路转给 worker；只放行用得到的路径，其它返回 403 |
+| **retrieval-proxy** | master 上的 nginx：嵌入、重排序的唯一入口（占 5002、5003），经直连链路转给 worker；只放行用得到的路径，其它返回 403。用主机网络（见 9.26） |
 | **embedding** | worker 上的知识库嵌入模型 bge-m3（中英文，1024 维）：把文档片段和问题转成向量（见 2.15） |
 | **reranker** | worker 上的重排序模型 bge-reranker-v2-m3：按与问题的相关度给检索出的片段重新打分（见 2.15） |
 
@@ -283,7 +283,7 @@ Open WebUI 默认的嵌入模型 `sentence-transformers/all-MiniLM-L6-v2` 只用
 - **嵌入 bge-m3**：中英文都好，单段最长 8192 token，输出 1024 维。Open WebUI 的 pgvector 向量列固定 1536 维，更长的向量会被截断，所以选型时维度不能超过 1536。
 - **重排序 bge-reranker-v2-m3**：先多取一些候选（Top K），再把每段和问题放在一起打分，只留最相关的几段（Top K Reranker）。只在打开混合搜索时生效。
 - **用 vLLM 跑**：它提供 OpenAI 格式的 `/v1/embeddings` 和 Cohere 格式的 `/v1/rerank`，正好是 Open WebUI「外部」重排序引擎发的格式，LiteLLM 两种都能转发。也可以让 Open WebUI 在自己容器里跑这两个模型，但那样要占内网服务器几 GB 内存和 CPU，模型也得在内网下载；放到 Spark 上用 GPU，内网照旧只连 LiteLLM（见 2.1）。
-- **模型放在 worker，入口在 master**：两个模型跑在另一台 Spark（worker）上，用自己的 compose（`retrieval/`）和 key；master 上的 nginx（`retrieval-proxy`，写在 `docling/` 里，和 Docling 一起启动）经两台 Spark 的直连链路转过去。LiteLLM 只连 master，防火墙规则不变，worker 不暴露给外联网。
+- **模型放在 worker，入口在 master**：两个模型跑在另一台 Spark（worker）上，用自己的 compose（`retrieval/`）和 key；master 上的 nginx（`retrieval-proxy`，写在 `docling/` 里，和 Docling 一起启动）经两台 Spark 的直连链路转过去。nginx 用主机网络（`network_mode: host`），不经 Docker 转发，否则发往 worker 的包来源地址不对（见 9.26）。LiteLLM 只连 master，防火墙规则不变，worker 不暴露给外联网。
 - **LiteLLM 里重排序选 Cohere 供应商**：vLLM 只对 `/v1`、`/v2` 等开头的路径校验 key，`/rerank`、`/score`、`/pooling` 不校验。LiteLLM 的 `hosted_vllm` 重排序会发到不校验 key 的 `/rerank`；`cohere` 供应商发到 `/v2/rerank`，带 key（实测：vLLM 日志 `POST /v2/rerank 200`，不带 key 返回 401）。不校验 key 的路径由 nginx 挡住：它只放行 `/health`、`/v1/models`、`/v1/embeddings`、`/v1/rerank`、`/v2/rerank`，其它返回 403（见 10.1）。
 
 本地实测（CPU 版，LiteLLM → nginx → 模型）：嵌入返回 1024 维向量；重排序对「合同违约怎么赔偿？」给违约条款打 0.68 分，给无关的两段打 0 分。用 Open WebUI 自己的嵌入和重排序代码调用，结果相同。经 nginx 访问 `/rerank`、`/score`、`/pooling` 及 `/v1/../rerank`、`%2e%2e` 这类绕路写法都返回 403。
@@ -312,7 +312,7 @@ Open WebUI 默认的嵌入模型 `sentence-transformers/all-MiniLM-L6-v2` 只用
 ├── docling/                    外联网 · DGX Spark
 │   ├── docker-compose.yml      DGX Spark master 配置：docling-gateway（对外 5001）+ docling（CUDA 镜像 + GPU，仅内部网络）
 │   │                           + retrieval-proxy（nginx，对外 5002、5003，转给 worker）
-│   ├── docker-compose.cpu.yml  本地测试叠加：docling 换 CPU 镜像、去掉 GPU（Spark 上不用）
+│   ├── docker-compose.cpu.yml  本地测试叠加：docling 换 CPU 镜像、去掉 GPU；retrieval-proxy 改回 bridge（Spark 上不用）
 │   ├── nginx/
 │   │   └── retrieval.conf.template  retrieval-proxy 的配置：转发目标、路径白名单
 │   ├── gateway/                OFD → PDF 转换网关（本地构建）
@@ -389,6 +389,7 @@ cd docling && cp .env.example .env
 | `EMBEDDING_PORT`、`RERANKER_PORT` | 默认 5002、5003：retrieval-proxy 对 LiteLLM 开放的端口，和 5001 一样只放行 LiteLLM 服务器 |
 | `RETRIEVAL_WORKER_ADDR` | worker 在两台 Spark 直连链路上的地址（169.254 开头，在 worker 上 `ip -br addr` 查看）。必填 |
 | `RETRIEVAL_WORKER_EMBEDDING_PORT`、`RETRIEVAL_WORKER_RERANKER_PORT` | 可选，默认 5012、5013，与 worker 上 `retrieval/.env` 的端口一致 |
+| `RETRIEVAL_PROXY_HEALTH_PORT` | 可选，默认 5004。nginx 的健康检查端口，只监听 master 本机的 `127.0.0.1`；被占用时改 |
 
 ```bash
 docker compose up -d --build
@@ -402,7 +403,7 @@ docker exec docling python -c "import torch; ok = torch.cuda.is_available(); pri
 
 期望输出 `True` 和 GPU 名称。输出 `False` 说明容器没拿到 GPU，Docling 会悄悄退回 CPU，能用但慢。
 
-同一次 `up -d` 也会启动 retrieval-proxy（nginx，见 2.15）。它的配置在 `docling/nginx/retrieval.conf.template`，只在容器启动时读一次，改了要 `docker compose restart retrieval-proxy`。
+同一次 `up -d` 也会启动 retrieval-proxy（nginx，见 2.15）。它用主机网络，直接在 master 上监听 `DOCLING_BIND_ADDR` 的 5002、5003，以及 `127.0.0.1:5004`（健康检查），启动前确认这三个端口没被占用（`ss -ltn | grep -E ':500[2-4] '` 应无输出）。它的配置在 `docling/nginx/retrieval.conf.template`，只在容器启动时读一次，改了要 `docker compose restart retrieval-proxy`。
 
 `--build` 会在本机构建网关镜像，需要能访问 Docker Hub、Debian 软件源和 PyPI；docling 的 cu130 镜像要从 quay.io 拉，arm64 压缩约 5.4GB。Spark 不能上外网时，在一台能上网的 ARM64 机器（比如 M 系列 Mac）上准备好两个镜像，再拷过去：
 
@@ -1484,6 +1485,20 @@ docker run --rm --privileged --pid=host alpine dmesg | grep 'Out of memory'
 
 **解决**：Docker Desktop → Settings → Resources，内存调到 14GB 左右（两个模型稳定后共占约 9GB）。DGX Spark 有 128GB 内存，不受影响。
 
+### 9.26 nginx 连不上 worker，master 主机却能连上（504）
+
+**症状**：经 master 的 5002、5003 访问返回 `504 Gateway Time-out`；在 master 主机上 `curl http://<worker 直连地址>:5012/health` 返回 200，从 nginx 容器里连却超时，ping 也不通。
+
+**原因**：容器发出的包经 Docker 转发出去时，来源地址会被改写（MASQUERADE）。改写用的是出口网卡的**主地址**，不看目标地址。master 的直连网卡上同时有局域网地址（10.198.x）和直连地址（169.254.x），主地址是局域网的那个，所以 worker 在直连链路上收到一个来自 10.198.x 的包，不回。主机自己发包时，Linux 按目标地址挑同网段的来源地址（169.254.x），所以能通。在 master 上抓包能看到：
+
+```bash
+sudo tcpdump -ni any icmp and host <worker 直连地址>
+```
+
+容器 ping 时，出网卡那一行的来源是 `10.198.x`，而不是 `169.254.x`。
+
+**解决**：retrieval-proxy 用主机网络（`network_mode: host`），不经 Docker 转发，来源地址和主机自己发包时一样。compose 里已经这样配了。本地 Mac 的 Docker Desktop 用主机网络时端口到不了 Mac，所以 `docker-compose.cpu.yml` 把它改回 bridge。
+
 ---
 
 ## 10. 安全说明
@@ -1500,7 +1515,7 @@ docker run --rm --privileged --pid=host alpine dmesg | grep 'Out of memory'
 | litellm-postgres | 外联网 | 仅 `litellm-net` | 仅容器间 |
 | docling-gateway | DGX Spark | 本地 `127.0.0.1:5001`；生产 `0.0.0.0:5001` | 生产用防火墙只放行 LiteLLM 服务器；除 `/health` 外都要 `X-Api-Key`（网关先校验，没有 key 的上传不会触发 OFD 转换） |
 | docling | DGX Spark | 仅 `docling-net` | 仅网关；自身也校验 `X-Api-Key` |
-| retrieval-proxy | DGX Spark master | 本地 `127.0.0.1:5002`、`5003`；生产 `0.0.0.0` | 生产用防火墙只放行 LiteLLM 服务器。只转发 `/health`、`/v1/models`、`/v1/embeddings`、`/v1/rerank`、`/v2/rerank`，其它 403 |
+| retrieval-proxy | DGX Spark master（主机网络） | 本地 `127.0.0.1:5002`、`5003`；生产 `0.0.0.0`；健康检查 `127.0.0.1:5004` | 生产用防火墙只放行 LiteLLM 服务器。主机网络下端口由主机的入站规则（如 ufw）管，不经 `DOCKER-USER` 链。只转发 `/health`、`/v1/models`、`/v1/embeddings`、`/v1/rerank`、`/v2/rerank`，其它 403 |
 | embedding、reranker | DGX Spark worker | 本地 `127.0.0.1:5012`、`5013`；生产 `0.0.0.0` | 生产用防火墙只放行 master 的直连链路地址。`/v1/*`、`/v2/*` 要 `Authorization: Bearer <RETRIEVAL_API_KEY>`，但 `/rerank`、`/score`、`/pooling` 不校验 key：绕过 nginx 直连 worker 就能调用，所以防火墙必须设 |
 
 内网到 LiteLLM 这一段走明文 HTTP，传的是对话内容和用户身份请求头。跨机器部署时，建议在 LiteLLM 前加 HTTPS 反向代理，至少用防火墙把 4000 端口限定给内网 Open WebUI 服务器。

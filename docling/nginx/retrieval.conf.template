@@ -3,8 +3,9 @@
 #
 #   LiteLLM ──→ master :5002(嵌入)/ :5003(重排序)──直连链路──→ worker :5012 / :5013
 #
-# 这是模板:nginx 镜像启动时用 envsubst 把 ${RETRIEVAL_...} 换成 docling/.env 里的值,
+# 这是模板:nginx 镜像启动时用 envsubst 把 ${RETRIEVAL_...} 换成 compose 传入的值,
 # 生成 /etc/nginx/conf.d/default.conf。只在容器启动时读一次,改了要 docker compose restart retrieval-proxy。
+# 生产用主机网络:listen 的地址和端口就是 master 主机上的。
 #
 # 只放行 LiteLLM 和健康检查用得到的路径,其它一律 403。
 # vLLM 的 /rerank、/score、/pooling 等路径不校验 key,不能放出去。
@@ -35,7 +36,7 @@ proxy_read_timeout 300s;
 
 # 嵌入:bge-m3
 server {
-    listen 5002;
+    listen ${RETRIEVAL_LISTEN_ADDR}:${RETRIEVAL_EMBEDDING_PORT};
 
     location ~ ^/(health|v1/models|v1/embeddings)$ {
         proxy_pass http://retrieval_embedding;
@@ -49,7 +50,7 @@ server {
 # 重排序:bge-reranker-v2-m3
 # LiteLLM 的 cohere 供应商发 /v2/rerank;Open WebUI 直连时发 /v1/rerank
 server {
-    listen 5003;
+    listen ${RETRIEVAL_LISTEN_ADDR}:${RETRIEVAL_RERANKER_PORT};
 
     location ~ ^/(health|v1/models|v1/rerank|v2/rerank)$ {
         proxy_pass http://retrieval_reranker;
@@ -60,9 +61,9 @@ server {
     }
 }
 
-# 容器自身的健康检查,只在容器内可达
+# 容器自身的健康检查,只监听 127.0.0.1(主机网络下即 master 本机)
 server {
-    listen 127.0.0.1:8080;
+    listen 127.0.0.1:${RETRIEVAL_HEALTH_PORT};
 
     location = /nginx-health {
         access_log off;

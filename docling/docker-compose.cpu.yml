@@ -12,3 +12,17 @@ services:
     image: quay.io/docling-project/docling-serve-cpu:v1.41.0
     # 去掉 docker-compose.yml 里的 GPU 分配,否则没有 NVIDIA 驱动的机器起不来
     deploy: !reset {}
+
+  # 本地 Mac 不用主机网络(Docker Desktop 的主机网络在虚拟机里,端口到不了 Mac),改回 bridge + 端口映射
+  retrieval-proxy:
+    network_mode: !reset null
+    networks:
+      - docling-net
+    ports:
+      - "${DOCLING_BIND_ADDR:-127.0.0.1}:${EMBEDDING_PORT:-5002}:5002"
+      - "${DOCLING_BIND_ADDR:-127.0.0.1}:${RERANKER_PORT:-5003}:5003"
+    environment:
+      # 容器内监听全部地址,由上面的端口映射决定对外绑定哪个地址
+      - RETRIEVAL_LISTEN_ADDR=0.0.0.0
+      - RETRIEVAL_EMBEDDING_PORT=5002
+      - RETRIEVAL_RERANKER_PORT=5003

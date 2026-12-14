@@ -121,9 +121,21 @@ services:
     container_name: retrieval-proxy
     restart: unless-stopped
 
+    # 用主机网络,不经 Docker 转发。经 Docker 转发时,发往 worker 的包来源地址被改写成
+    # 网卡的主地址(局域网 10.198.x),不是直连链路的 169.254 地址,worker 不回包(README 9.26)。
+    # 所以这里没有 ports / networks:nginx 直接在主机上监听 5002、5003。
+    # 本地 Mac 由 docker-compose.cpu.yml 改回 bridge。
+    network_mode: host
+
     environment:
       # 镜像启动时只把这几个变量代入模板,nginx 自己的 $ 变量不受影响
       - NGINX_ENVSUBST_FILTER=^RETRIEVAL_
+      # 监听地址与端口:与 docling-gateway 相同,生产 0.0.0.0
+      - RETRIEVAL_LISTEN_ADDR=${DOCLING_BIND_ADDR:-127.0.0.1}
+      - RETRIEVAL_EMBEDDING_PORT=${EMBEDDING_PORT:-5002}
+      - RETRIEVAL_RERANKER_PORT=${RERANKER_PORT:-5003}
+      # 容器健康检查用,只监听 127.0.0.1;主机上 5004 被占用时在 .env 里改
+      - RETRIEVAL_HEALTH_PORT=${RETRIEVAL_PROXY_HEALTH_PORT:-5004}
       # worker 在直连链路上的地址(169.254 开头);本地测试 host.docker.internal
       - RETRIEVAL_WORKER_ADDR=${RETRIEVAL_WORKER_ADDR:?RETRIEVAL_WORKER_ADDR 必须在 docling/.env 里设置}
       - RETRIEVAL_WORKER_EMBEDDING_PORT=${RETRIEVAL_WORKER_EMBEDDING_PORT:-5012}
@@ -133,17 +145,9 @@ services:
       # 模板只在容器启动时读一次,改了要 restart
       - ./nginx/retrieval.conf.template:/etc/nginx/templates/default.conf.template:ro
 
-    ports:
-      # 与 docling-gateway 相同:生产 0.0.0.0,防火墙只放行 LiteLLM 服务器
-      - "${DOCLING_BIND_ADDR:-127.0.0.1}:${EMBEDDING_PORT:-5002}:5002"
-      - "${DOCLING_BIND_ADDR:-127.0.0.1}:${RERANKER_PORT:-5003}:5003"
-
-    networks:
-      - docling-net
-
     healthcheck:
       # 只检查 nginx 本身;worker 是否可用看 README 7.9
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/nginx-health"]
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:$${RETRIEVAL_HEALTH_PORT}/nginx-health"]
       interval: 30s
       timeout: 5s
       retries: 3
