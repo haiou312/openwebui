@@ -38,7 +38,8 @@
 ```
 ┌──────────── 公司内网服务器 ─────────────┐
 │  Open WebUI ─┬─ Open Terminal           │
-│              └─ PostgreSQL（openwebui 库）│
+│              ├─ PostgreSQL（openwebui 库）│
+│              └─ Apprise ──→ 公司邮件服务器 │
 └──────┼──────────────────────────────────┘
        │ 唯一出口：LiteLLM :4000（一个地址、一个 key）
 ┌──────▼──────────────── 公司外联网 ───────────────────────┐
@@ -58,6 +59,7 @@
 | 公司内网服务器 | 仓库根目录 | open-webui | `ghcr.io/open-webui/open-webui:v0.14.0` |
 | | | open-terminal | `ghcr.io/open-webui/open-terminal:0.19.0` |
 | | | postgres | `pgvector/pgvector:0.8.7-pg17` |
+| | | apprise | `caronc/apprise:2.4.0` |
 | 外联网 · LiteLLM 服务器 | `litellm/` | litellm | `ghcr.io/berriai/litellm:v1.108.26` |
 | | | litellm-postgres | `pgvector/pgvector:0.8.7-pg17` |
 | 外联网 · DGX Spark | `docling/` | docling-gateway | `docling-gateway:1.0.0`（本地构建，`docling/gateway/`） |
@@ -69,6 +71,7 @@
 | **open-webui** | 聊天界面、用户认证、会话与知识库；向 LiteLLM 注入 `X-OpenWebUI-User-*` 请求头 |
 | **open-terminal** | 多用户隔离的真实 Linux shell（agent 的行动层） |
 | **postgres** | Open WebUI 的关系数据 + 向量数据 |
+| **apprise** | 把 Open WebUI 的通知 Webhook 转成邮件（见 6.10）。只有 open-webui 能访问它 |
 | **litellm** | 统一模型列表、用户归属、请求日志、花费统计；透传 Docling。不做审查与脱敏 |
 | **litellm-postgres** | LiteLLM 的请求日志（含对话原文）、花费、虚拟 key |
 | **docling-gateway** | Docling 的唯一入口（占 5001 端口）：OFD 先转成 PDF 再交给 Docling，其它请求原样转发；校验 `X-Api-Key` |
@@ -83,6 +86,7 @@
 | 外联网 LiteLLM | DGX Spark docling-gateway | 5001 | 文档解析（网关再转给同机的 Docling） |
 | 外联网 LiteLLM | 外部模型服务 | 视上游而定 | 模型请求 |
 | 内网 Open WebUI、Open Terminal | 内网 Nexus | 视 Nexus 而定（常见 8081） | 下载 Python 包（pip / uv），见 6.9 |
+| 内网 Apprise | 公司邮件服务器 | 465 或 587 | 发提醒邮件，见 6.10 |
 
 外联网**不需要反向连进内网**：LiteLLM 的库跟着 LiteLLM 放在外联网，Open WebUI 的库留在内网。
 
@@ -268,7 +272,7 @@ Open WebUI 自带的代码解释器（Pyodide）保留，但它在**用户浏览
 
 ```
 .
-├── docker-compose.yml          内网服务器：open-webui + open-terminal + postgres，以及 pip 源配置（configs）
+├── docker-compose.yml          内网服务器：open-webui + open-terminal + postgres + apprise，以及 pip 源配置（configs）
 ├── .env                        内网的真实配置与密钥（已被 .gitignore 排除）
 ├── .env.example                内网配置模板
 ├── .gitignore                  排除密钥与凭据
@@ -308,6 +312,7 @@ Open WebUI 自带的代码解释器（Pyodide）保留，但它在**用户浏览
 | `open-webui-data` | 内网 | `/app/backend/data` | 会话、上传文件、头像、本地嵌入与语音识别模型缓存 |
 | `open-terminal-home` | 内网 | `/home` | 各用户的 Linux 家目录 |
 | `postgres-data` | 内网 | `/var/lib/postgresql/data` | openwebui 库（关系数据 + 向量） |
+| `apprise-config` | 内网 | `/config` | 收件配置 `<key>.cfg`，含 SMTP 授权码 |
 | `litellm-postgres-data` | 外联网 | `/var/lib/postgresql/data` | litellm 库（请求日志、花费、key） |
 
 Docling 和网关都无状态，不需要数据卷。
@@ -746,6 +751,77 @@ compose 据前两项生成 `/etc/pip.conf`（两个容器）和 `/etc/uv/uv.toml
 
 本地实测：建一个不能上外网的 Docker 网络，里面用 http 服务按 Nexus 的路径格式模拟 Nexus，compose 的 `configs` 原样照搬。结果：Open WebUI 装工具依赖的函数、AI 用户的 `pip install` 和 `uv run --with`、`OPEN_TERMINAL_PIP_PACKAGES` 预装，都从模拟的 Nexus 下载成功；AI 用户装的包重建容器后还在，别的用户看不到；预装的包所有用户可用。
 
+### 6.10 邮件提醒（Apprise）
+
+Open WebUI 没有内置发邮件的功能，它的提醒只能发 Webhook。compose 里的 `apprise` 服务（[Apprise API](https://github.com/caronc/apprise-api)）接收这个 Webhook，再经公司邮件服务器发出邮件。
+
+能发提醒的事件只有这几种，由用户在自己的通知设置里勾选：对话回复完成、对话回复失败、频道新消息、日历提醒、自动化任务失败。
+
+compose 里与此相关的设置：
+
+| 位置 | 设置 | 作用 |
+|---|---|---|
+| open-webui | `ENABLE_LOCAL_WEB_FETCH=true` | 不开的话，Webhook 发不到内网地址。副作用见 10.6 |
+| apprise | `APPRISE_CONFIG_LOCK=yes` | 配置不能通过网页或 API 查看和修改，只能改卷里的文件。必须开，原因见 10.6 |
+| apprise | `APPRISE_STATELESS_MODE=no` | 只能按已有的 key 发送，调用方不能自带收件地址 |
+| apprise | `APPRISE_ALLOW_SERVICES=mailto` | 只能发邮件 |
+| 两者 | 网络 `notify-net` | 只有 open-webui 和 apprise 在里面；apprise 不发布端口，open-terminal 访问不到它 |
+
+**第 1 步：给每个收件人建一个 key**
+
+一个 key 对应 `apprise-config` 卷里的一个 `<key>.cfg` 文件，内容是一行邮件地址。key 只能用字母、数字、`_`、`-`。例如给张三建 `zhangsan`：
+
+```bash
+docker exec -i -u 1000 apprise sh -c 'umask 077 && cat > /config/zhangsan.cfg' <<'EOF'
+owui=mailtos://<SMTP 账号>:<授权码>@<SMTP 服务器>:465?mode=ssl&from=<发件地址>&to=zhangsan@example.com
+EOF
+```
+
+- 开头的 `owui=` 是 tag，**不能省**：配置锁定后，Apprise 只接受指定了 tag 的发送请求，否则返回 400 `A specific tag other than 'all' is required`。Webhook 地址里对应带 `tag=owui`
+- 服务器用 587 端口（STARTTLS）时，端口改成 587，并去掉 `mode=ssl`
+- 邮件服务器的证书是自签的或公司内部 CA 签的，Apprise 会拒绝连接（424，日志里是 `Connection error while submitting email`）。在地址里加 `&verify=no`
+- 账号或授权码里有 `@ : / ? & #` 等字符，要先做 URL 编码，例如 `@` 写成 `%40`、`/` 写成 `%2F`
+- `-u 1000` 是 apprise 进程的用户；`umask 077` 让文件只有它能读
+
+**第 2 步：测试这个 key**
+
+从 open-webui 容器发，走的就是 Webhook 的实际路径。期望输出 `200`，收件箱里收到一封「测试」：
+
+```bash
+docker exec open-webui curl -sS -o /dev/null -w '%{http_code}\n' -X POST -H 'Content-Type: application/json' -d '{"title":"测试","message":"Apprise 测试邮件"}' 'http://apprise:8000/notify/zhangsan?tag=owui&:message=body'
+```
+
+不是 `200` 或没收到时，去掉 `-o /dev/null` 再跑一次可以看到错误原因，或者看 apprise 的日志：
+
+```bash
+docker logs --since 5m apprise
+```
+
+**第 3 步：管理员打开「用户 Webhook」**
+
+设置 → 功能 → 用户 Webhook。这是 PersistentConfig（键 `ui.enable_user_webhooks`），在面板里改。
+
+**第 4 步：用户添加通知目标**
+
+用户进入设置 → 通知 → 添加通知目标，选 Webhook。三类事件的数据格式不同，要建三个目标，各自只勾对应的事件：
+
+| 勾选的事件 | Webhook 地址 |
+|---|---|
+| 对话回复完成、对话回复失败、频道新消息 | `http://apprise:8000/notify/<key>?tag=owui&:message=body` |
+| 日历提醒 | `http://apprise:8000/notify/<key>?tag=owui&:title=body&title=日历提醒` |
+| 自动化任务失败 | `http://apprise:8000/notify/<key>?tag=owui&:data.message=body&title=自动化任务失败` |
+
+- `:a=body` 是 Apprise 的字段改名：把 Open WebUI 发来的字段 `a` 当作邮件正文。Apprise 收到没有正文的请求会拒收，所以每类事件都要指定一个有内容的字段；用错字段会被拒收（400）
+- `title=…` 是邮件主题，只在 Open WebUI 没给主题时生效。日历提醒和自动化失败本身不带主题，不加的话邮件没有主题
+
+注意：
+
+- 通知目标里的「发送测试」**会报失败**：Open WebUI 的测试数据里没有正文字段，Apprise 会拒收。用第 2 步的命令测试
+- 「对话回复完成」邮件的正文是 AI 回复的内容，最多约 1000 字
+- key 是谁的，邮件就发给谁。用户填错 key，提醒会发到别人的邮箱
+
+本地实测：临时起一个 Mailpit（要求 SSL 和密码登录，自签证书，密码带 `@` 和 `/`）当邮件服务器，用 Open WebUI 自己的通知代码把五类事件按上表的地址各发一次，全部收到，主题和正文正确；用错字段、「发送测试」都被拒收；关掉 `ENABLE_LOCAL_WEB_FETCH` 后，Open WebUI 不接受这个地址。还确认了：配置读取、改写和自带收件地址的发送都返回 403；密码错误时发送失败（424）；open-terminal 解析不到 `apprise`。
+
 ---
 
 ## 7. 验证
@@ -758,7 +834,7 @@ compose 据前两项生成 `/etc/pip.conf`（两个容器）和 `/etc/uv/uv.toml
 docker compose ps
 ```
 
-期望 `postgres`、`open-webui`、`litellm`、`litellm-postgres`、`docling-gateway`、`docling` 为 `(healthy)`，`open-terminal` 为 `Up`。
+期望 `postgres`、`open-webui`、`apprise`、`litellm`、`litellm-postgres`、`docling-gateway`、`docling` 为 `(healthy)`，`open-terminal` 为 `Up`。
 
 ### 7.2 审查是否生效
 
@@ -837,6 +913,20 @@ docker exec open-terminal pip index versions pip 2>/dev/null | head -1
 
 再在聊天里选 Open Terminal，让 AI 装一个镜像里没有的包（比如 `pip install tabulate`），输出里应有 `Looking in indexes: <Nexus 地址>` 和 `Successfully installed`。
 
+### 7.8 邮件提醒（Apprise）
+
+发一封测试邮件的方法见 6.10 第 2 步。另外确认配置读不出来，期望输出 `403`：
+
+```bash
+docker exec open-webui curl -sS -o /dev/null -w '%{http_code}\n' http://apprise:8000/json/urls/zhangsan
+```
+
+确认 open-terminal 访问不到 apprise，期望输出 `000` 并报 `Could not resolve host`：
+
+```bash
+docker exec open-terminal curl -sS -o /dev/null -w '%{http_code}\n' --max-time 5 http://apprise:8000/status
+```
+
 ---
 
 ## 8. 日常运维
@@ -885,6 +975,7 @@ ORDER BY "startTime" DESC LIMIT 20;
 | open-webui | `v0.14.0` | `.env` 的 `WEBUI_DOCKER_TAG` | github.com/open-webui/open-webui/releases |
 | litellm | `v1.108.26` | `litellm/docker-compose.yml` | github.com/BerriAI/litellm/releases（跟 `1.108.x` LTS 线，release 名带 `(LTS)`；跳过 `-rc` / `-dev`） |
 | open-terminal | `0.19.0`（镜像标签**不带 v**；GitHub 标签从 0.14.1 起写作 `v0.14.1`） | `docker-compose.yml` | github.com/open-webui/open-terminal/releases |
+| apprise | `2.4.0`（**不带 v**；`latest`、`edge` 是滚动标签） | `docker-compose.yml` | github.com/caronc/apprise-api/releases |
 | pgvector | `0.8.7-pg17` | `docker-compose.yml` 与 `litellm/docker-compose.yml`（两处保持一致） | github.com/pgvector/pgvector 的 CHANGELOG.md |
 | docling | `v1.41.0`（带 v） | `docling/docker-compose.yml`（cu130 镜像）与 `docker-compose.cpu.yml`（本地 CPU 镜像），两处同版本 | github.com/docling-project/docling-serve/releases |
 | docling-gateway | `1.0.0`（自己的版本号，改了网关代码就加一） | `docling/docker-compose.yml` 的 `image:` | —— |
@@ -946,6 +1037,12 @@ docker exec postgres pg_dumpall -U openwebui > backup-$(date +%F).sql
 
 ```bash
 tar czf config-$(date +%F).tar.gz .env
+```
+
+Apprise 的收件配置在 `apprise-config` 卷里，含 SMTP 授权码，备份文件要和 `.env` 一样妥善保管：
+
+```bash
+docker run --rm -v apprise-config:/config:ro -v "$PWD":/backup alpine tar czf /backup/apprise-config-$(date +%F).tar.gz -C /config .
 ```
 
 外联网 LiteLLM 服务器（`litellm/` 目录）：
@@ -1219,6 +1316,7 @@ docker compose up -d --force-recreate open-webui open-terminal
 | open-webui | 内网 | `0.0.0.0:3000` | 内网用户访问 |
 | open-terminal | 内网 | `127.0.0.1:8000` | 仅本机 |
 | postgres | 内网 | 仅 `ai-net` | 仅容器间 |
+| apprise | 内网 | 仅 `notify-net` | 仅 open-webui |
 | litellm | 外联网 | 本地 `127.0.0.1:4000`；生产 `0.0.0.0:4000` | 生产用防火墙只放行内网 Open WebUI 服务器 |
 | litellm-postgres | 外联网 | 仅 `litellm-net` | 仅容器间 |
 | docling-gateway | DGX Spark | 本地 `127.0.0.1:5001`；生产 `0.0.0.0:5001` | 生产用防火墙只放行 LiteLLM 服务器；除 `/health` 外都要 `X-Api-Key`（网关先校验，没有 key 的上传不会触发 OFD 转换） |
@@ -1256,6 +1354,21 @@ cliproxyapi/logs/         运行日志
 ### 10.5 对话原文入库
 
 `store_prompts_in_spend_logs: true` 会把**全部对话原文**存进外联网 LiteLLM 服务器上的 `litellm` 库（`litellm-postgres`）。审查与脱敏已停用，原文里的密钥、个人信息也会原样入库，涉及隐私合规时需评估。关闭方法是把该项设为 `false`（代价是失去"用户说了什么"的排查能力）。
+
+### 10.6 为邮件提醒开启了内网访问
+
+Open WebUI 默认拒绝向内网地址发请求，防止用户借它访问内网服务。为了让 Webhook 发到 apprise，compose 给 open-webui 设了 `ENABLE_LOCAL_WEB_FETCH=true`。这个开关是全局的，没有只放行 Webhook 的办法，所以现在：
+
+- 用户可以在聊天里让 Open WebUI 抓取内网 HTTP 地址，工具联网同样可以
+- 能抓到什么，取决于 open-webui 所在服务器能访问到哪些内网服务
+
+为此 apprise 开了 `APPRISE_CONFIG_LOCK`：否则任何用户都能让 Open WebUI 抓取 `http://apprise:8000/json/urls/<key>`，拿到带 SMTP 授权码的完整地址。
+
+不用邮件提醒时，删掉 compose 里的 `ENABLE_LOCAL_WEB_FETCH=true` 这一行，再重建 open-webui 即可恢复默认：
+
+```bash
+docker compose up -d open-webui
+```
 
 ---
 

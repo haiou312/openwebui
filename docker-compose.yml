@@ -146,6 +146,10 @@ services:
       # v0.13.5 起 Terminals 改名 Machines:新变量名是 MACHINE_CONNECTIONS,
       # 旧名 TERMINAL_SERVER_CONNECTIONS 仍作为回退读取;库里的旧键升级时自动改名。
       - 'TERMINAL_SERVER_CONNECTIONS=[{"id":"open-terminal","name":"Open Terminal","url":"http://open-terminal:8000","auth_type":"bearer","key":"${OPEN_TERMINAL_API_KEY}","path":"/openapi.json","enabled":true}]'
+      # 允许向内网地址发请求,通知 Webhook 才能发到 http://apprise:8000(见下方 apprise 服务)。
+      # 没有只放行 Webhook 的开关:用户在聊天里抓网页、工具联网,也都能访问内网 HTTP 服务。
+      # 不用邮件提醒时删掉这一行。不是 PersistentConfig,改了 up -d 即生效。
+      - ENABLE_LOCAL_WEB_FETCH=true
 
     # pip 只从内网 Nexus 下载(见文件末尾的 configs):
     # 管理员添加的工具/函数声明了 requirements 时,Open WebUI 调 pip 按需安装。
@@ -164,6 +168,7 @@ services:
 
     networks:
       - ai-net
+      - notify-net
 
     healthcheck:
       test:
@@ -180,11 +185,65 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # ===================================================================
+  # Apprise API
+  # 把 Open WebUI 的通知 Webhook 转成邮件(SMTP)。
+  # 每个收件人一个 key,对应 /config/<key>.cfg 里的一行 owui=mailtos://... 地址;
+  # Open WebUI 里的 Webhook 地址填 http://apprise:8000/notify/<key>?tag=owui&:message=body
+  # (配置锁定后必须带 tag)。配置与用法见 README 6.10。
+  # ===================================================================
+  apprise:
+    # 正式 release,标签【不带 v】;latest / edge 是滚动标签
+    image: caronc/apprise:2.4.0
+    container_name: apprise
+    restart: unless-stopped
+
+    environment:
+      # key 直接对应 /config 下的同名文件
+      - APPRISE_STATEFUL_MODE=simple
+      - APPRISE_WORKER_COUNT=1
+      # 锁定配置:任何 API 都读不出、改不了配置(只能改文件)。
+      # 必须开:open-webui 开了 ENABLE_LOCAL_WEB_FETCH,用户可以让它抓取
+      # http://apprise:8000/json/urls/<key>,不锁的话会返回带 SMTP 密码的完整地址。
+      - APPRISE_CONFIG_LOCK=yes
+      # 关掉配置管理网页,反正已锁定
+      - APPRISE_ADMIN=no
+      # 只接受按 key 发送,不接受调用方自带目标地址的发送
+      - APPRISE_STATELESS_MODE=no
+      # 只允许发邮件;以后要接别的渠道(企业微信等),在这里加上它的协议名
+      - APPRISE_ALLOW_SERVICES=mailto
+
+    volumes:
+      # 收件配置:<key>.cfg,每个文件一行 mailtos:// 地址(含 SMTP 授权码)
+      - apprise-config:/config
+
+    # 不发布端口,也不进 ai-net:只有 open-webui 能访问它,open-terminal 访问不到。
+    # 它要能连上 SMTP 服务器,所以 notify-net 不能设成 internal。
+    networks:
+      - notify-net
+
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:8000/status"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
 # 内网三个服务共处的网络,可以直接用服务名互访:
 #   open-webui → http://open-terminal:8000、postgres:5432
 networks:
   ai-net:
     name: ai-net
+    driver: bridge
+  # 只有 open-webui 和 apprise 在里面:open-webui → http://apprise:8000
+  notify-net:
+    name: notify-net
     driver: bridge
 
 volumes:
@@ -194,6 +253,8 @@ volumes:
     name: open-terminal-home
   postgres-data:
     name: postgres-data
+  apprise-config:
+    name: apprise-config
 
 # =====================================================================
 # Python 包源:open-webui 与 open-terminal 的 pip(open-terminal 还有 uv)
