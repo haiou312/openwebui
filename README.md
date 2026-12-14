@@ -363,7 +363,25 @@ Docling 和网关都无状态，不需要数据卷。
 
 > 内网服务器不能上外网也没关系：Open WebUI 的嵌入模型、语音识别模型和 tiktoken 编码都打包在镜像里，`.env` 的 `HF_HUB_OFFLINE=1` 等几项让它不再访问 HuggingFace（实测断网启动约 15 秒、嵌入可用）；pip 和 uv 只从内网 Nexus 下载（见 6.9）。联网搜索、网页抓取仍会直接访问外网，不经过 LiteLLM。
 >
-> 离线服务器拉不了镜像时，在能上网的机器上把 3 个镜像存成 tar（注意要 `linux/amd64`），拷过去 `docker load -i`。
+> 离线服务器拉不了镜像时，在能上网的机器上把主栈的 4 个镜像（postgres、open-webui、open-terminal、apprise）存成 tar，拷过去导入。内网服务器是 x86，拉的时候要指定 `linux/amd64`。
+
+在能上网的机器上：
+
+```bash
+for i in pgvector/pgvector:0.8.7-pg17 ghcr.io/open-webui/open-webui:v0.14.0 ghcr.io/open-webui/open-terminal:0.19.0 caronc/apprise:2.4.0; do docker pull --platform linux/amd64 "$i" || break; done
+```
+
+```bash
+docker save pgvector/pgvector:0.8.7-pg17 ghcr.io/open-webui/open-webui:v0.14.0 ghcr.io/open-webui/open-terminal:0.19.0 caronc/apprise:2.4.0 | gzip > main-images.tar.gz
+```
+
+在内网服务器上：
+
+```bash
+gunzip -c main-images.tar.gz | docker load
+```
+
+只差某一个镜像时（比如后来新加的 apprise），只导出那一个即可。版本号以 `docker-compose.yml` 为准，升级后这里要同步改。
 
 ---
 
@@ -405,7 +423,7 @@ docker exec docling python -c "import torch; ok = torch.cuda.is_available(); pri
 
 同一次 `up -d` 也会启动 retrieval-proxy（nginx，见 2.15）。它用主机网络，直接在 master 上监听 `DOCLING_BIND_ADDR` 的 5002、5003，以及 `127.0.0.1:5004`（健康检查），启动前确认这三个端口没被占用（`ss -ltn | grep -E ':500[2-4] '` 应无输出）。它的配置在 `docling/nginx/retrieval.conf.template`，只在容器启动时读一次，改了要 `docker compose restart retrieval-proxy`。
 
-`--build` 会在本机构建网关镜像，需要能访问 Docker Hub、Debian 软件源和 PyPI；docling 的 cu130 镜像要从 quay.io 拉，arm64 压缩约 5.4GB。Spark 不能上外网时，在一台能上网的 ARM64 机器（比如 M 系列 Mac）上准备好两个镜像，再拷过去：
+`--build` 会在本机构建网关镜像，需要能访问 Docker Hub、Debian 软件源和 PyPI；docling 的 cu130 镜像要从 quay.io 拉，arm64 压缩约 5.4GB。Spark 不能上外网时，在一台能上网的 ARM64 机器（比如 M 系列 Mac）上准备好三个镜像（网关、docling、retrieval-proxy 用的 nginx），再拷过去：
 
 ```bash
 cd docling && docker compose build docling-gateway && docker pull --platform linux/arm64 quay.io/docling-project/docling-serve-cu130:v1.41.0 && docker pull --platform linux/arm64 nginx:1.30.9-alpine
