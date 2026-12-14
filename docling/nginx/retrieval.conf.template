@@ -1,0 +1,71 @@
+# =====================================================================
+# retrieval-proxy —— DGX Spark master 上的 nginx,把嵌入、重排序请求转给 worker
+#
+#   LiteLLM ──→ master :5002(嵌入)/ :5003(重排序)──直连链路──→ worker :5012 / :5013
+#
+# 这是模板:nginx 镜像启动时用 envsubst 把 ${RETRIEVAL_...} 换成 docling/.env 里的值,
+# 生成 /etc/nginx/conf.d/default.conf。只在容器启动时读一次,改了要 docker compose restart retrieval-proxy。
+#
+# 只放行 LiteLLM 和健康检查用得到的路径,其它一律 403。
+# vLLM 的 /rerank、/score、/pooling 等路径不校验 key,不能放出去。
+# key 不在这里校验:Authorization 头原样转给 worker,由 vLLM 校验。
+# =====================================================================
+
+upstream retrieval_embedding {
+    server ${RETRIEVAL_WORKER_ADDR}:${RETRIEVAL_WORKER_EMBEDDING_PORT};
+    keepalive 16;
+}
+
+upstream retrieval_reranker {
+    server ${RETRIEVAL_WORKER_ADDR}:${RETRIEVAL_WORKER_RERANKER_PORT};
+    keepalive 16;
+}
+
+# 以下对本文件里所有 server 生效
+server_tokens off;
+# 一次批量嵌入的请求体可能有几 MB
+client_max_body_size 20m;
+# 复用到 worker 的连接
+proxy_http_version 1.1;
+proxy_set_header Connection "";
+# worker 不通时尽快失败;重建索引时单次批量嵌入可能较慢
+proxy_connect_timeout 5s;
+proxy_send_timeout 300s;
+proxy_read_timeout 300s;
+
+# 嵌入:bge-m3
+server {
+    listen 5002;
+
+    location ~ ^/(health|v1/models|v1/embeddings)$ {
+        proxy_pass http://retrieval_embedding;
+    }
+
+    location / {
+        return 403;
+    }
+}
+
+# 重排序:bge-reranker-v2-m3
+# LiteLLM 的 cohere 供应商发 /v2/rerank;Open WebUI 直连时发 /v1/rerank
+server {
+    listen 5003;
+
+    location ~ ^/(health|v1/models|v1/rerank|v2/rerank)$ {
+        proxy_pass http://retrieval_reranker;
+    }
+
+    location / {
+        return 403;
+    }
+}
+
+# 容器自身的健康检查,只在容器内可达
+server {
+    listen 127.0.0.1:8080;
+
+    location = /nginx-health {
+        access_log off;
+        return 200 "ok\n";
+    }
+}

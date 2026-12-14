@@ -1,0 +1,23 @@
+# =====================================================================
+# 本地测试用的叠加配置(Mac 等没有 NVIDIA GPU 的机器)。DGX Spark 上不用。
+#
+# 换成 vLLM 的 CPU 镜像、去掉 GPU 分配。不想每次写 -f,就在本地的 retrieval/.env 里加:
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.cpu.yml
+# 两个模型的 CPU 版稳定后共占约 9GB 内存,Docker Desktop 的内存要调到 14GB 左右。
+# =====================================================================
+
+services:
+  # 与 docker-compose.yml 同版本,有 arm64
+  embedding:
+    image: vllm/vllm-openai-cpu:v0.35.0
+    # 去掉 GPU 分配,否则没有 NVIDIA 驱动的机器起不来
+    deploy: !reset {}
+    environment:
+      # CPU 版的 KV cache 默认占很多内存;嵌入和重排序用不了多少,给 1GB
+      - VLLM_CPU_KVCACHE_SPACE=1
+
+  reranker:
+    image: vllm/vllm-openai-cpu:v0.35.0
+    deploy: !reset {}
+    environment:
+      - VLLM_CPU_KVCACHE_SPACE=1

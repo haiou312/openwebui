@@ -46,7 +46,8 @@
 │  LiteLLM 服务器                                          │
 │    LiteLLM ── PostgreSQL（litellm 库：日志、花费、key）  │
 │      ├─ /v1/*       模型请求 ─────────────────┐          │
-│      └─ /docling/*  文档解析 ──→ DGX Spark：Docling      │
+│      │   其中嵌入、重排序 ──→ Spark master nginx ──→ Spark worker │
+│      └─ /docling/*  文档解析 ──→ DGX Spark master：Docling │
 └───────────────────────────────────────────────┼──────────┘
                                                 ▼
                          CLIProxyAPI / 外部大模型（公司外部）
@@ -62,8 +63,11 @@
 | | | apprise | `caronc/apprise:2.4.0` |
 | 外联网 · LiteLLM 服务器 | `litellm/` | litellm | `ghcr.io/berriai/litellm:v1.108.26` |
 | | | litellm-postgres | `pgvector/pgvector:0.8.7-pg17` |
-| 外联网 · DGX Spark | `docling/` | docling-gateway | `docling-gateway:1.0.0`（本地构建，`docling/gateway/`） |
+| 外联网 · DGX Spark master | `docling/` | docling-gateway | `docling-gateway:1.0.0`（本地构建，`docling/gateway/`） |
 | | | docling | `quay.io/docling-project/docling-serve-cu130:v1.41.0`（GPU；本地 Mac 用 `docling-serve-cpu:v1.41.0`） |
+| | | retrieval-proxy | `nginx:1.30.9-alpine` |
+| 外联网 · DGX Spark worker | `retrieval/` | embedding | `vllm/vllm-openai:v0.35.0`，模型 `BAAI/bge-m3`（GPU；本地 Mac 用 `vllm-openai-cpu:v0.35.0`） |
+| | | reranker | 同上镜像，模型 `BAAI/bge-reranker-v2-m3` |
 | 公司外部 | `cliproxyapi/`（仅本地模拟） | cli-proxy-api | `eceasy/cli-proxy-api:v8.1.17` |
 
 | 服务 | 职责 |
@@ -76,6 +80,9 @@
 | **litellm-postgres** | LiteLLM 的请求日志（含对话原文）、花费、虚拟 key |
 | **docling-gateway** | Docling 的唯一入口（占 5001 端口）：OFD 先转成 PDF 再交给 Docling，其它请求原样转发；校验 `X-Api-Key` |
 | **docling** | 知识库文档提取：Word / Excel / PPT / PDF / ODF（odt、ods、odp）→ Markdown，表格保留。只在 `docling-net` 内部可达 |
+| **retrieval-proxy** | master 上的 nginx：嵌入、重排序的唯一入口（占 5002、5003），经直连链路转给 worker；只放行用得到的路径，其它返回 403 |
+| **embedding** | worker 上的知识库嵌入模型 bge-m3（中英文，1024 维）：把文档片段和问题转成向量（见 2.15） |
+| **reranker** | worker 上的重排序模型 bge-reranker-v2-m3：按与问题的相关度给检索出的片段重新打分（见 2.15） |
 
 ### 网络访问方向
 
@@ -83,7 +90,9 @@
 |---|---|---|---|
 | 浏览器 | 内网 Open WebUI | 3000 | 聊天界面 |
 | 内网 Open WebUI | 外联网 LiteLLM | 4000 | 模型请求 `/v1/*`、文档解析 `/docling/*` |
-| 外联网 LiteLLM | DGX Spark docling-gateway | 5001 | 文档解析（网关再转给同机的 Docling） |
+| 外联网 LiteLLM | DGX Spark master docling-gateway | 5001 | 文档解析（网关再转给同机的 Docling） |
+| 外联网 LiteLLM | DGX Spark master retrieval-proxy | 5002、5003 | 知识库嵌入与重排序（见 6.11） |
+| DGX Spark master retrieval-proxy | DGX Spark worker embedding、reranker | 5012、5013 | 走两台 Spark 的直连链路（169.254 开头的地址） |
 | 外联网 LiteLLM | 外部模型服务 | 视上游而定 | 模型请求 |
 | 内网 Open WebUI、Open Terminal | 内网 Nexus | 视 Nexus 而定（常见 8081） | 下载 Python 包（pip / uv），见 6.9 |
 | 内网 Apprise | 公司邮件服务器 | 465 或 587 | 发提醒邮件，见 6.10 |
@@ -92,16 +101,17 @@
 
 ### 本地测试环境
 
-本地（一台 Mac）按同样的边界拆成 4 个互不感知的 compose 项目，彼此只通过 `host.docker.internal` 访问，模拟跨机器：
+本地（一台 Mac）按同样的边界拆成 5 个互不感知的 compose 项目，彼此只通过 `host.docker.internal` 访问，模拟跨机器：
 
 | compose 项目 | 目录 | 宿主机端口 | 谁来访问 |
 |---|---|---|---|
 | `ai-stack` | 根目录 | `0.0.0.0:3000`、`127.0.0.1:8000` | 浏览器 |
 | `litellm` | `litellm/` | `127.0.0.1:4000` | open-webui 经 `http://host.docker.internal:4000` |
-| `docling` | `docling/` | `127.0.0.1:5001`（docling-gateway） | litellm 经 `http://host.docker.internal:5001` |
+| `docling` | `docling/` | `127.0.0.1:5001`（docling-gateway）、`5002`、`5003`（retrieval-proxy） | litellm 经 `http://host.docker.internal:5001`（5002、5003 同理） |
+| `retrieval` | `retrieval/` | `127.0.0.1:5012`（embedding）、`5013`（reranker） | retrieval-proxy 经 `http://host.docker.internal:5012`（5013 同理） |
 | `cliproxyapi` | `cliproxyapi/` | `127.0.0.1:8317` | litellm 经 `http://host.docker.internal:8317/v1` |
 
-生产上只需把这几个地址换成真实的服务器地址——内网 `.env` 的 `LITELLM_BASE_URL`，以及 LiteLLM `/ui` 里模型的 API Base 与 `/docling` 透传的 Target，服务定义不用改。
+生产上只需把这几个地址换成真实的服务器地址——内网 `.env` 的 `LITELLM_BASE_URL`，LiteLLM `/ui` 里模型的 API Base 与 `/docling` 透传的 Target，以及 `docling/.env` 的 `RETRIEVAL_WORKER_ADDR`，服务定义不用改。
 
 > 上游**不写进任何 compose、不接入任何内部网络**。LiteLLM 通过网络地址访问它，与访问 OpenRouter 在架构上完全同构。本地用 CLIProxyAPI 模拟时它照样是外部服务：独立启停，`docker compose down`、`up -d --remove-orphans` 怎么折腾其它项目都波及不到它。
 
@@ -266,6 +276,18 @@ OFD 是国标 GB/T 33190 的版式文档格式，数电发票、电子证照、�
 
 Open WebUI 自带的代码解释器（Pyodide）保留，但它在**用户浏览器**里运行，不能从 Nexus 装包，只能用自带的约 40 个包（numpy、pandas、matplotlib、openpyxl、python-docx 等）；Open WebUI 给模型的提示词里也写明了不要在里面装包。需要别的包时，让 AI 在 Open Terminal 里跑代码。
 
+### 2.15 为什么嵌入和重排序换成 bge-m3 + bge-reranker-v2-m3
+
+Open WebUI 默认的嵌入模型 `sentence-transformers/all-MiniLM-L6-v2` 只用英文训练，中文问题经常找不到对应段落；默认也不做重排序，向量检索出的前 3 段直接交给模型。
+
+- **嵌入 bge-m3**：中英文都好，单段最长 8192 token，输出 1024 维。Open WebUI 的 pgvector 向量列固定 1536 维，更长的向量会被截断，所以选型时维度不能超过 1536。
+- **重排序 bge-reranker-v2-m3**：先多取一些候选（Top K），再把每段和问题放在一起打分，只留最相关的几段（Top K Reranker）。只在打开混合搜索时生效。
+- **用 vLLM 跑**：它提供 OpenAI 格式的 `/v1/embeddings` 和 Cohere 格式的 `/v1/rerank`，正好是 Open WebUI「外部」重排序引擎发的格式，LiteLLM 两种都能转发。也可以让 Open WebUI 在自己容器里跑这两个模型，但那样要占内网服务器几 GB 内存和 CPU，模型也得在内网下载；放到 Spark 上用 GPU，内网照旧只连 LiteLLM（见 2.1）。
+- **模型放在 worker，入口在 master**：两个模型跑在另一台 Spark（worker）上，用自己的 compose（`retrieval/`）和 key；master 上的 nginx（`retrieval-proxy`，写在 `docling/` 里，和 Docling 一起启动）经两台 Spark 的直连链路转过去。LiteLLM 只连 master，防火墙规则不变，worker 不暴露给外联网。
+- **LiteLLM 里重排序选 Cohere 供应商**：vLLM 只对 `/v1`、`/v2` 等开头的路径校验 key，`/rerank`、`/score`、`/pooling` 不校验。LiteLLM 的 `hosted_vllm` 重排序会发到不校验 key 的 `/rerank`；`cohere` 供应商发到 `/v2/rerank`，带 key（实测：vLLM 日志 `POST /v2/rerank 200`，不带 key 返回 401）。不校验 key 的路径由 nginx 挡住：它只放行 `/health`、`/v1/models`、`/v1/embeddings`、`/v1/rerank`、`/v2/rerank`，其它返回 403（见 10.1）。
+
+本地实测（CPU 版，LiteLLM → nginx → 模型）：嵌入返回 1024 维向量；重排序对「合同违约怎么赔偿？」给违约条款打 0.68 分，给无关的两段打 0 分。用 Open WebUI 自己的嵌入和重排序代码调用，结果相同。经 nginx 访问 `/rerank`、`/score`、`/pooling` 及 `/v1/../rerank`、`%2e%2e` 这类绕路写法都返回 403。
+
 ---
 
 ## 3. 项目结构
@@ -288,13 +310,22 @@ Open WebUI 自带的代码解释器（Pyodide）保留，但它在**用户浏览
 │   └── .env.example            配置模板
 │
 ├── docling/                    外联网 · DGX Spark
-│   ├── docker-compose.yml      DGX Spark 配置：docling-gateway（对外 5001）+ docling（CUDA 镜像 + GPU，仅内部网络）
+│   ├── docker-compose.yml      DGX Spark master 配置：docling-gateway（对外 5001）+ docling（CUDA 镜像 + GPU，仅内部网络）
+│   │                           + retrieval-proxy（nginx，对外 5002、5003，转给 worker）
 │   ├── docker-compose.cpu.yml  本地测试叠加：docling 换 CPU 镜像、去掉 GPU（Spark 上不用）
+│   ├── nginx/
+│   │   └── retrieval.conf.template  retrieval-proxy 的配置：转发目标、路径白名单
 │   ├── gateway/                OFD → PDF 转换网关（本地构建）
 │   │   ├── app.py              转发全部请求，拦截 OFD 上传
 │   │   ├── ofd2pdf.py          单个文件的转换（在子进程里跑 easyofd）
 │   │   ├── requirements.txt    依赖，全部钉版本
 │   │   └── Dockerfile          python:3.12.16-slim + 文泉驿正黑
+│   ├── .env                    真实配置与密钥（已排除）
+│   └── .env.example            配置模板
+│
+├── retrieval/                  外联网 · DGX Spark worker
+│   ├── docker-compose.yml      embedding（bge-m3，5012）+ reranker（bge-reranker-v2-m3，5013），vLLM + GPU
+│   ├── docker-compose.cpu.yml  本地测试叠加：换 vLLM 的 CPU 镜像、去掉 GPU（Spark 上不用）
 │   ├── .env                    真实配置与密钥（已排除）
 │   └── .env.example            配置模板
 │
@@ -314,6 +345,7 @@ Open WebUI 自带的代码解释器（Pyodide）保留，但它在**用户浏览
 | `postgres-data` | 内网 | `/var/lib/postgresql/data` | openwebui 库（关系数据 + 向量） |
 | `apprise-config` | 内网 | `/config` | 收件配置 `<key>.cfg`，含 SMTP 授权码 |
 | `litellm-postgres-data` | 外联网 | `/var/lib/postgresql/data` | litellm 库（请求日志、花费、key） |
+| `model-cache` | DGX Spark worker | `/root/.cache/huggingface` | 嵌入和重排序模型，各约 2.2GB；丢了会重新下载 |
 
 Docling 和网关都无状态，不需要数据卷。
 
@@ -339,7 +371,11 @@ Docling 和网关都无状态，不需要数据卷。
 
 按依赖顺序：先 DGX Spark 上的 Docling，再外联网的 LiteLLM，最后内网主栈。三处各自 `cp .env.example .env` 再填值；密钥用 `openssl rand -hex 24` 生成，**不要沿用示例**。
 
-### 步骤 1：DGX Spark —— Docling
+### 步骤 1：两台 DGX Spark —— Docling、嵌入与重排序
+
+master 跑 Docling 和模型入口（`docling/`），worker 跑嵌入与重排序模型（`retrieval/`）。两边互不依赖，先起哪个都行；worker 没起来时，master 上的 nginx 照样能启动，只是请求会返回 502。
+
+#### master：Docling + 模型入口（`docling/`）
 
 ```bash
 cd docling && cp .env.example .env
@@ -350,6 +386,9 @@ cd docling && cp .env.example .env
 | `DOCLING_API_KEY` | `openssl rand -hex 24`。LiteLLM 那边要填同一个值 |
 | `DOCLING_BIND_ADDR` | 模板默认 `0.0.0.0`（LiteLLM 在另一台服务器上），并用防火墙只放行 LiteLLM 服务器；也可以填 Spark 在外联网的网卡 IP |
 | `OFD_CONVERT_TIMEOUT`、`OFD_MAX_PARALLEL` | 可选，默认 120 秒、2 个并发（见 2.13） |
+| `EMBEDDING_PORT`、`RERANKER_PORT` | 默认 5002、5003：retrieval-proxy 对 LiteLLM 开放的端口，和 5001 一样只放行 LiteLLM 服务器 |
+| `RETRIEVAL_WORKER_ADDR` | worker 在两台 Spark 直连链路上的地址（169.254 开头，在 worker 上 `ip -br addr` 查看）。必填 |
+| `RETRIEVAL_WORKER_EMBEDDING_PORT`、`RETRIEVAL_WORKER_RERANKER_PORT` | 可选，默认 5012、5013，与 worker 上 `retrieval/.env` 的端口一致 |
 
 ```bash
 docker compose up -d --build
@@ -363,14 +402,16 @@ docker exec docling python -c "import torch; ok = torch.cuda.is_available(); pri
 
 期望输出 `True` 和 GPU 名称。输出 `False` 说明容器没拿到 GPU，Docling 会悄悄退回 CPU，能用但慢。
 
+同一次 `up -d` 也会启动 retrieval-proxy（nginx，见 2.15）。它的配置在 `docling/nginx/retrieval.conf.template`，只在容器启动时读一次，改了要 `docker compose restart retrieval-proxy`。
+
 `--build` 会在本机构建网关镜像，需要能访问 Docker Hub、Debian 软件源和 PyPI；docling 的 cu130 镜像要从 quay.io 拉，arm64 压缩约 5.4GB。Spark 不能上外网时，在一台能上网的 ARM64 机器（比如 M 系列 Mac）上准备好两个镜像，再拷过去：
 
 ```bash
-cd docling && docker compose build docling-gateway && docker pull --platform linux/arm64 quay.io/docling-project/docling-serve-cu130:v1.41.0
+cd docling && docker compose build docling-gateway && docker pull --platform linux/arm64 quay.io/docling-project/docling-serve-cu130:v1.41.0 && docker pull --platform linux/arm64 nginx:1.30.9-alpine
 ```
 
 ```bash
-docker save docling-gateway:1.0.0 quay.io/docling-project/docling-serve-cu130:v1.41.0 | gzip > docling-images.tar.gz
+docker save docling-gateway:1.0.0 quay.io/docling-project/docling-serve-cu130:v1.41.0 nginx:1.30.9-alpine | gzip > docling-images.tar.gz
 ```
 
 在 Spark 上：
@@ -381,7 +422,64 @@ gunzip -c docling-images.tar.gz | docker load
 
 之后去掉 `--build` 启动即可。
 
-> **本地测试（Mac 等没有 NVIDIA GPU 的机器）**：在本地的 `docling/.env` 里加一行 `COMPOSE_FILE=docker-compose.yml:docker-compose.cpu.yml`，叠加的 `docker-compose.cpu.yml` 会把 docling 换回 CPU 镜像并去掉 GPU 分配，其余命令和 Spark 上一样；`DOCLING_BIND_ADDR` 改成 `127.0.0.1`。不加这行，没有 NVIDIA 驱动的机器上 docling 起不来。
+> **本地测试（Mac 等没有 NVIDIA GPU 的机器）**：在本地的 `docling/.env` 里加一行 `COMPOSE_FILE=docker-compose.yml:docker-compose.cpu.yml`，叠加的 `docker-compose.cpu.yml` 会把 docling 换回 CPU 镜像并去掉 GPU 分配，其余命令和 Spark 上一样；`DOCLING_BIND_ADDR` 改成 `127.0.0.1`。不加这行，没有 NVIDIA 驱动的机器上 docling 起不来。本地 `RETRIEVAL_WORKER_ADDR` 填 `host.docker.internal`，转给本机的 `retrieval` 项目。
+
+#### worker：嵌入与重排序（`retrieval/`）
+
+```bash
+cd retrieval && cp .env.example .env
+```
+
+| 变量 | 值 |
+|---|---|
+| `RETRIEVAL_API_KEY` | `openssl rand -hex 24`，和 Docling 的 key 分开。LiteLLM 里两个模型的 API Key 填同一个值 |
+| `RETRIEVAL_BIND_ADDR` | 模板默认 `0.0.0.0`，并用防火墙只放行 master 的直连链路地址。这两个端口上有不校验 key 的路径，**不能对外联网开放**；只靠 master 的 nginx 过滤 |
+| `EMBEDDING_PORT`、`RERANKER_PORT` | 默认 5012、5013，master 的 `RETRIEVAL_WORKER_*_PORT` 要一致 |
+| `HF_ENDPOINT`、`HF_HUB_OFFLINE` | 可选。首次启动从 huggingface.co 下载模型；访问不了时填镜像站，或按下文从别的机器拷模型并设 `HF_HUB_OFFLINE=1` |
+
+**先给两个模型留出 GPU 内存。** 它们各占 GPU 内存的 5%（`--gpu-memory-utilization=0.05`，约 6GB，共约 12GB）。vLLM 启动时检查空闲内存，worker 上的 Qwen 占得太满时这两个起不来，日志里会提示空闲内存不足。Qwen 跨两台 Spark 运行时，调低它的 GPU 内存占比，留出约 12GB。
+
+```bash
+docker compose up -d
+```
+
+首次启动要下载模型，各约 2.2GB，到 `(healthy)` 可能要几分钟：
+
+```bash
+docker compose ps
+```
+
+worker 不能上外网时，在一台能上网的 ARM64 机器上准备镜像和模型：
+
+```bash
+docker pull --platform linux/arm64 vllm/vllm-openai:v0.35.0 && docker save vllm/vllm-openai:v0.35.0 | gzip > retrieval-images.tar.gz
+```
+
+模型在 `model-cache` 卷里。先在这台机器上按下文「本地测试」把两个模型跑起来一次（会下载到卷里），再把卷打包：
+
+```bash
+docker run --rm -v model-cache:/cache:ro -v "$PWD":/backup alpine tar czf /backup/model-cache.tar.gz -C /cache .
+```
+
+在 worker 上：
+
+```bash
+gunzip -c retrieval-images.tar.gz | docker load
+```
+
+```bash
+docker volume create model-cache && docker run --rm -v model-cache:/cache -v "$PWD":/backup alpine tar xzf /backup/model-cache.tar.gz -C /cache
+```
+
+在 `retrieval/.env` 里加一行 `HF_HUB_OFFLINE=1`（只读本地缓存，不联网检查），再启动。本地实测：设了它、模型已在卷里时，两个模型不联网正常启动。
+
+最后在 master 上确认能经直连链路连到 worker（期望 `200`）：
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:5002/health
+```
+
+> **本地测试**：`retrieval/.env` 里加 `COMPOSE_FILE=docker-compose.yml:docker-compose.cpu.yml`、`RETRIEVAL_BIND_ADDR=127.0.0.1`。两个模型的 CPU 版稳定后共占约 9GB 内存，Docker Desktop 的内存要调到 14GB 左右（Settings → Resources），否则会反复重启（见 9.25）。
 
 ### 步骤 2：外联网 —— LiteLLM
 
@@ -420,6 +518,9 @@ docker compose ps
 |---|---|---|---|---|---|
 | 上游 GPT | 上游实际可用的模型，逐个加，如 `gpt-6-sol` | `openai/gpt-6-sol` | 上游地址；本地 `http://host.docker.internal:8317/v1` | 上游密钥 | — |
 | Qwen3.8-Flash-Next（两台 DGX Spark） | `Qwen3.8-Flash-Next` | `openai/Qwen3.8-Flash-Next`（与 Spark 的 `SERVED_NAME` 一致；`QUANT=int4ar` 时是 `Qwen3.8-Flash-Next-INT4-AR`） | `http://<DGX Spark 局域网 IP>:8888/v1`。不要用 `start.sh` 横幅里 169.254 开头的地址，那是两台 Spark 之间的直连链路 | Spark 上 `TENSORFOLD_API_KEY` 的值；Spark 没设 key 时填任意非空字符串 | 超时 1800 秒：256K 提示词的 prefill 约 100 秒才出第一个 token |
+
+| 嵌入（DGX Spark） | `bge-m3` | `hosted_vllm/bge-m3`（供应商选 vLLM） | `http://<DGX Spark master 地址>:5002/v1`；本地 `http://host.docker.internal:5002/v1` | worker 上 `retrieval/.env` 的 `RETRIEVAL_API_KEY` | 模式（mode）选 `embedding` |
+| 重排序（DGX Spark） | `bge-reranker-v2-m3` | `cohere/bge-reranker-v2-m3`（**供应商选 Cohere**，原因见 2.15） | `http://<DGX Spark master 地址>:5003`（**不带 `/v1`**）；本地 `http://host.docker.internal:5003` | 同上 | 模式选 `rerank` |
 
 不要用 `*` 通配（原因见 2.8）。`/v1/models` 列出不代表能调用，加完每个模型都要发一次真实请求（见 9.17）。
 
@@ -822,6 +923,29 @@ docker logs --since 5m apprise
 
 本地实测：临时起一个 Mailpit（要求 SSL 和密码登录，自签证书，密码带 `@` 和 `/`）当邮件服务器，用 Open WebUI 自己的通知代码把五类事件按上表的地址各发一次，全部收到，主题和正文正确；用错字段、「发送测试」都被拒收；关掉 `ENABLE_LOCAL_WEB_FETCH` 后，Open WebUI 不接受这个地址。还确认了：配置读取、改写和自带收件地址的发送都返回 403；密码错误时发送失败（424）；open-terminal 解析不到 `apprise`。
 
+### 6.11 知识库检索：嵌入与重排序
+
+模型跑在 DGX Spark worker 上，经 LiteLLM 和 master 的 nginx 转发（原因见 2.15）。在 Open WebUI 的 **管理员面板 → 设置 → 文档** 里改。这些都是 PersistentConfig，库里已经有值，改 `.env` 无效（见 9.2）：
+
+| 设置 | 值 | 说明 |
+|---|---|---|
+| 嵌入模型引擎 | `OpenAI` | |
+| 接口地址、API 密钥（嵌入） | `<LiteLLM 地址>/v1`（本地 `http://host.docker.internal:4000/v1`）；LiteLLM key | 即内网 `.env` 的 `LITELLM_BASE_URL` 加 `/v1`，以及 `LITELLM_API_KEY` |
+| 嵌入模型 | `bge-m3` | |
+| 嵌入层批处理大小 | `16` | 一次请求嵌入几段。默认 `1` 时重建索引很慢 |
+| 混合搜索 | 打开 | 不打开时重排序不生效 |
+| 重新排名引擎 | `外部` | |
+| 接口地址、API 密钥（重排序） | `<LiteLLM 地址>/v1/rerank`（**完整地址**）；LiteLLM key | Open WebUI 直接 POST 这个地址，不会自己拼路径 |
+| 重新排名模型 | `bge-reranker-v2-m3` | |
+| Top K | `10` | 先取 10 段候选 |
+| Top K Reranker | `4` | 重排序后交给模型几段 |
+| 相关性阈值 | `0`（先不设） | 重排序分数在 0–1 之间，设了会丢掉低于它的片段。用一段时间、看过实际分数再定 |
+| BM25 混合搜索权重 | 默认 `0.5`；以中文文档为主可调到 `0.3` | BM25 按空格分词，对不带空格的中文基本不起作用；对编号、型号、英文术语这类精确词有用。设 `0` 就是只用向量检索 |
+
+**换嵌入模型后必须重建索引。** 知识库里已有的片段是旧模型算的向量（384 维），和新模型的向量不能比较，不重建的话检索结果是乱的。保存设置后，在同一页的「重新索引向量」处点「重建索引」，等它跑完再用知识库。
+
+模型单次输入上限是 2048 token（compose 里的 `--max-model-len=2048`）。Open WebUI 每段默认 1000 字（`rag.chunk_size`），约 500–1000 token，够用；把分段调到 2000 字以上时，同步调大这个值。设大了模型启动时按最大长度预留内存，占用会成倍增加。
+
 ---
 
 ## 7. 验证
@@ -834,7 +958,7 @@ docker logs --since 5m apprise
 docker compose ps
 ```
 
-期望 `postgres`、`open-webui`、`apprise`、`litellm`、`litellm-postgres`、`docling-gateway`、`docling` 为 `(healthy)`，`open-terminal` 为 `Up`。
+期望 `postgres`、`open-webui`、`apprise`、`litellm`、`litellm-postgres`、`docling-gateway`、`docling`、`retrieval-proxy`、`embedding`、`reranker` 为 `(healthy)`，`open-terminal` 为 `Up`。
 
 ### 7.2 审查是否生效
 
@@ -927,6 +1051,38 @@ docker exec open-webui curl -sS -o /dev/null -w '%{http_code}\n' http://apprise:
 docker exec open-terminal curl -sS -o /dev/null -w '%{http_code}\n' --max-time 5 http://apprise:8000/status
 ```
 
+### 7.9 嵌入与重排序经 LiteLLM 可用
+
+在 LiteLLM 服务器上执行（`<key>` 换成 LiteLLM key）。嵌入，期望输出 `1024`：
+
+```bash
+curl -s http://127.0.0.1:4000/v1/embeddings -H "Authorization: Bearer <key>" -H 'Content-Type: application/json' -d '{"model":"bge-m3","input":"合同违约的赔偿责任"}' | python3 -c "import json,sys; print(len(json.load(sys.stdin)['data'][0]['embedding']))"
+```
+
+重排序，期望 `index` 为 `1` 的那段分数明显高于 `0`：
+
+```bash
+curl -s http://127.0.0.1:4000/v1/rerank -H "Authorization: Bearer <key>" -H 'Content-Type: application/json' -d '{"model":"bge-reranker-v2-m3","query":"合同违约怎么赔偿？","documents":["今天天气晴朗。","一方违约的，应当承担赔偿损失等违约责任。"]}'
+```
+
+在 LiteLLM 服务器上确认经 master 访问要 key（期望 `401`），不校验 key 的路径被 nginx 挡住（期望 `403`）：
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" http://<DGX Spark master 地址>:5002/v1/models
+```
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" -X POST http://<DGX Spark master 地址>:5003/rerank
+```
+
+在 LiteLLM 服务器上确认连不到 worker 的模型端口（期望超时或连接被拒，输出 `000`）：
+
+```bash
+curl -s -m 5 -o /dev/null -w "%{http_code}\n" http://<worker 外联网地址>:5012/health
+```
+
+在 worker 上执行 `nvidia-smi`，进程列表里应有两个 vLLM 进程；没有的话模型在用 CPU，能用但慢。最后在 Open WebUI 里对知识库问一个只有中文文档里才有答案的问题，回答下方的引用应指向正确的段落。
+
 ---
 
 ## 8. 日常运维
@@ -978,6 +1134,9 @@ ORDER BY "startTime" DESC LIMIT 20;
 | apprise | `2.4.0`（**不带 v**；`latest`、`edge` 是滚动标签） | `docker-compose.yml` | github.com/caronc/apprise-api/releases |
 | pgvector | `0.8.7-pg17` | `docker-compose.yml` 与 `litellm/docker-compose.yml`（两处保持一致） | github.com/pgvector/pgvector 的 CHANGELOG.md |
 | docling | `v1.41.0`（带 v） | `docling/docker-compose.yml`（cu130 镜像）与 `docker-compose.cpu.yml`（本地 CPU 镜像），两处同版本 | github.com/docling-project/docling-serve/releases |
+| vllm（嵌入、重排序） | `v0.35.0`（带 v；GPU 镜像 `vllm/vllm-openai`，本地 CPU 镜像 `vllm/vllm-openai-cpu`） | `retrieval/docker-compose.yml` 与 `docker-compose.cpu.yml`，两处同版本 | github.com/vllm-project/vllm/releases |
+| bge-m3、bge-reranker-v2-m3 | HuggingFace 提交号（`--revision=`） | `retrieval/docker-compose.yml` 的 `command`。换了要重建知识库索引（见 6.11） | huggingface.co/BAAI/bge-m3、huggingface.co/BAAI/bge-reranker-v2-m3 |
+| nginx（retrieval-proxy） | `1.30.9-alpine`（**不带 v**；跟双数次版本号的 stable 线，`1.31.x` 是 mainline） | `docling/docker-compose.yml` | nginx.org/en/CHANGES-1.30 |
 | docling-gateway | `1.0.0`（自己的版本号，改了网关代码就加一） | `docling/docker-compose.yml` 的 `image:` | —— |
 | 网关依赖 | easyofd `20260427`（按日期发版）、基础镜像 `python:3.12.16-slim` | `docling/gateway/requirements.txt`、`Dockerfile` | pypi.org/project/easyofd、hub.docker.com/_/python |
 | cli-proxy-api（上游） | `v8.1.17` | `cliproxyapi/docker-compose.yml` | github.com/router-for-me/CLIProxyAPI/releases |
@@ -1057,7 +1216,7 @@ tar czf config-litellm-$(date +%F).tar.gz .env config.yaml
 
 在 `/ui` 里加的模型和 Docling 透传都在 `litellm-postgres` 里，所以上面的 SQL dump 就包含它们。库里的模型 API key 是用 `.env` 里的 `LITELLM_SALT_KEY` 加密的，**dump 和 `.env` 要一起留**，只有 dump 恢复出来的 key 解不开。不要用 `docker compose down -v`：`-v` 会把 `litellm-postgres-data` 一起删掉。
 
-Docling 和网关无状态，只需留好 `docling/.env`。
+master 上的 Docling、网关和 nginx 都无状态，只需留好 `docling/.env`。worker 上 `model-cache` 卷里的模型丢了会重新下载，不用备份，只需留好 `retrieval/.env`。
 
 ### 8.5 日志
 
@@ -1305,6 +1464,26 @@ docker exec litellm sh -c 'cat /app/config.yaml > /dev/null && echo OK'
 docker compose up -d --force-recreate open-webui open-terminal
 ```
 
+### 9.24 vLLM 起不来：`Insufficient space in /dev/shm`
+
+**症状**：embedding、reranker 一直 `health: starting`，反复重启，日志里有 `Insufficient space in /dev/shm for shared-memory allocation: 160 MiB required, 64 MiB free`。
+
+**原因**：Docker 默认只给容器 64MB 共享内存，vLLM 的进程之间用共享内存传数据，不够用。
+
+**解决**：compose 里两个服务都设了 `shm_size: 1gb`，不要删。
+
+### 9.25 本地模型容器反复重启，却看不出是内存不够
+
+**症状**：embedding、reranker 反复重启，日志只有 `WorkerProc initialization failed`；`docker inspect` 的 `OOMKilled` 是 `false`，退出码 `0`。
+
+**原因**：Docker Desktop 默认只分 8GB 内存。bge-m3 的 CPU 版加载时一个进程就要约 3.5GB，两个模型一起启动时被内核 OOM 杀掉。被杀的是容器里的子进程（`VLLM::Worker`），不是容器主进程，所以 Docker 不记为 OOM。确认方法：
+
+```bash
+docker run --rm --privileged --pid=host alpine dmesg | grep 'Out of memory'
+```
+
+**解决**：Docker Desktop → Settings → Resources，内存调到 14GB 左右（两个模型稳定后共占约 9GB）。DGX Spark 有 128GB 内存，不受影响。
+
 ---
 
 ## 10. 安全说明
@@ -1321,6 +1500,8 @@ docker compose up -d --force-recreate open-webui open-terminal
 | litellm-postgres | 外联网 | 仅 `litellm-net` | 仅容器间 |
 | docling-gateway | DGX Spark | 本地 `127.0.0.1:5001`；生产 `0.0.0.0:5001` | 生产用防火墙只放行 LiteLLM 服务器；除 `/health` 外都要 `X-Api-Key`（网关先校验，没有 key 的上传不会触发 OFD 转换） |
 | docling | DGX Spark | 仅 `docling-net` | 仅网关；自身也校验 `X-Api-Key` |
+| retrieval-proxy | DGX Spark master | 本地 `127.0.0.1:5002`、`5003`；生产 `0.0.0.0` | 生产用防火墙只放行 LiteLLM 服务器。只转发 `/health`、`/v1/models`、`/v1/embeddings`、`/v1/rerank`、`/v2/rerank`，其它 403 |
+| embedding、reranker | DGX Spark worker | 本地 `127.0.0.1:5012`、`5013`；生产 `0.0.0.0` | 生产用防火墙只放行 master 的直连链路地址。`/v1/*`、`/v2/*` 要 `Authorization: Bearer <RETRIEVAL_API_KEY>`，但 `/rerank`、`/score`、`/pooling` 不校验 key：绕过 nginx 直连 worker 就能调用，所以防火墙必须设 |
 
 内网到 LiteLLM 这一段走明文 HTTP，传的是对话内容和用户身份请求头。跨机器部署时，建议在 LiteLLM 前加 HTTPS 反向代理，至少用防火墙把 4000 端口限定给内网 Open WebUI 服务器。
 
@@ -1383,7 +1564,11 @@ cd litellm && docker compose up -d                     # 外联网 LiteLLM
 ```
 
 ```bash
-cd docling && docker compose up -d --build             # Docling + 网关（本地 Mac 的 .env 里要有 COMPOSE_FILE，见步骤 1）
+cd docling && docker compose up -d --build             # master：Docling + 网关 + retrieval-proxy（本地 Mac 的 .env 里要有 COMPOSE_FILE，见步骤 1）
+```
+
+```bash
+cd retrieval && docker compose up -d                   # worker：嵌入与重排序（本地 Mac 同样要 COMPOSE_FILE）
 ```
 
 ```bash

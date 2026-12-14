@@ -109,6 +109,52 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # ===================================================================
+  # retrieval-proxy —— 知识库嵌入、重排序的入口(nginx)
+  # 两个模型跑在另一台 DGX Spark(worker)上,见 retrieval/。这里经两台 Spark 的直连链路转过去:
+  #   LiteLLM ──→ :5002(嵌入)/ :5003(重排序)──→ worker :5012 / :5013
+  # 只放行用得到的路径,其它 403(vLLM 有几个不校验 key 的路径),配置在 ./nginx。
+  # ===================================================================
+  retrieval-proxy:
+    # nginx 的 stable 线(双数次版本号);1.31.x 是 mainline
+    image: nginx:1.30.9-alpine
+    container_name: retrieval-proxy
+    restart: unless-stopped
+
+    environment:
+      # 镜像启动时只把这几个变量代入模板,nginx 自己的 $ 变量不受影响
+      - NGINX_ENVSUBST_FILTER=^RETRIEVAL_
+      # worker 在直连链路上的地址(169.254 开头);本地测试 host.docker.internal
+      - RETRIEVAL_WORKER_ADDR=${RETRIEVAL_WORKER_ADDR:?RETRIEVAL_WORKER_ADDR 必须在 docling/.env 里设置}
+      - RETRIEVAL_WORKER_EMBEDDING_PORT=${RETRIEVAL_WORKER_EMBEDDING_PORT:-5012}
+      - RETRIEVAL_WORKER_RERANKER_PORT=${RETRIEVAL_WORKER_RERANKER_PORT:-5013}
+
+    volumes:
+      # 模板只在容器启动时读一次,改了要 restart
+      - ./nginx/retrieval.conf.template:/etc/nginx/templates/default.conf.template:ro
+
+    ports:
+      # 与 docling-gateway 相同:生产 0.0.0.0,防火墙只放行 LiteLLM 服务器
+      - "${DOCLING_BIND_ADDR:-127.0.0.1}:${EMBEDDING_PORT:-5002}:5002"
+      - "${DOCLING_BIND_ADDR:-127.0.0.1}:${RERANKER_PORT:-5003}:5003"
+
+    networks:
+      - docling-net
+
+    healthcheck:
+      # 只检查 nginx 本身;worker 是否可用看 README 7.9
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/nginx-health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
 networks:
   docling-net:
     name: docling-net
