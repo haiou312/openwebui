@@ -5,7 +5,8 @@ name: docling
 #
 # Word / Excel / PDF / PPT / ODF → Markdown,表格保留为 Markdown 表格;
 # 扫描件用镜像内置的 RapidOCR(中英文)识别并还原表格结构。
-# Docling 不支持 OFD:前面放一个 docling-gateway,OFD 先转成 PDF 再交给 Docling。
+# Docling 不支持 OFD,老版 Office(.xls/.doc/.ppt/.rtf)又要靠镜像里没有的 LibreOffice:
+# 前面放一个 docling-gateway,OFD 先转成 PDF、老版 Office 先转成新版,再交给 Docling。
 #
 #   LiteLLM /docling/* ──→ docling-gateway(:5001,对外) ──→ docling(只在 docling-net 内)
 #
@@ -20,14 +21,17 @@ name: docling
 
 services:
   # ===================================================================
-  # docling-gateway —— OFD 转 PDF + 原样转发
-  # 代码在 ./gateway(app.py、ofd2pdf.py),转换用 easyofd,字体用文泉驿正黑。
+  # docling-gateway —— OFD 转 PDF、老版 Office 转新版 + 原样转发
+  # 代码在 ./gateway:ofd2pdf.py 用 easyofd(字体用文泉驿正黑),office.py 用 LibreOffice。
+  # 依赖全部装在镜像里,运行时不联网。
   # ===================================================================
   docling-gateway:
     build: ./gateway
-    image: docling-gateway:1.0.0
+    image: docling-gateway:1.1.0
     container_name: docling-gateway
     restart: unless-stopped
+    # 转换超时被杀的 soffice 会留下孤儿进程,由 init 回收
+    init: true
 
     depends_on:
       docling:
@@ -41,6 +45,9 @@ services:
       - OFD_CONVERT_TIMEOUT=${OFD_CONVERT_TIMEOUT:-120}
       # 同时进行的 OFD 转换数
       - OFD_MAX_PARALLEL=${OFD_MAX_PARALLEL:-2}
+      # 单个老版 Office 文件的转换超时(秒)、同时进行的转换数
+      - OFFICE_CONVERT_TIMEOUT=${OFFICE_CONVERT_TIMEOUT:-120}
+      - OFFICE_MAX_PARALLEL=${OFFICE_MAX_PARALLEL:-2}
 
     ports:
       # 占用原来 Docling 的端口,LiteLLM 的 DOCLING_URL 不用改。

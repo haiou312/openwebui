@@ -1,6 +1,6 @@
 # AI Stack — 带用户级可观测性的自托管 AI 工作台
 
-一套 Docker Compose 编排的私有 AI 服务栈，按网络边界分三处部署：公司内网放 **Open WebUI**（前端）、**Open Terminal**（给 agent 的真实 shell）和 **PostgreSQL + pgvector**；外联网放 **LiteLLM**（模型网关，内网唯一的对外出口）和 DGX Spark 上的 **Docling**（知识库文档提取，前置一个把 OFD 转成 PDF 的网关）。
+一套 Docker Compose 编排的私有 AI 服务栈，按网络边界分三处部署：公司内网放 **Open WebUI**（前端）、**Open Terminal**（给 agent 的真实 shell）和 **PostgreSQL + pgvector**；外联网放 **LiteLLM**（模型网关，内网唯一的对外出口）和 DGX Spark 上的 **Docling**（知识库文档提取，前置一个把 OFD 转成 PDF、老版 Office 转成新版的网关）。
 
 模型由**外部上游**提供——本栈只要求一个 OpenAI 兼容端点，可以是 OpenAI 官方、Azure、自建 vLLM，或任何兼容代理。上游不由本项目编排。
 
@@ -63,7 +63,7 @@
 | | | apprise | `caronc/apprise:2.4.0` |
 | 外联网 · LiteLLM 服务器 | `litellm/` | litellm | `ghcr.io/berriai/litellm:v1.108.26` |
 | | | litellm-postgres | `pgvector/pgvector:0.8.7-pg17` |
-| 外联网 · DGX Spark master | `docling/` | docling-gateway | `docling-gateway:1.0.0`（本地构建，`docling/gateway/`） |
+| 外联网 · DGX Spark master | `docling/` | docling-gateway | `docling-gateway:1.1.0`（本地构建，`docling/gateway/`） |
 | | | docling | `quay.io/docling-project/docling-serve-cu130:v1.41.0`（GPU；本地 Mac 用 `docling-serve-cpu:v1.41.0`） |
 | | | retrieval-proxy | `nginx:1.30.9-alpine` |
 | 外联网 · DGX Spark worker | `retrieval/` | embedding | `vllm/vllm-openai:v0.35.0`，模型 `BAAI/bge-m3`（GPU；本地 Mac 用 `vllm-openai-cpu:v0.35.0`） |
@@ -78,7 +78,7 @@
 | **apprise** | 把 Open WebUI 的通知 Webhook 转成邮件（见 6.10）。只有 open-webui 能访问它 |
 | **litellm** | 统一模型列表、用户归属、请求日志、花费统计；透传 Docling。不做审查与脱敏 |
 | **litellm-postgres** | LiteLLM 的请求日志（含对话原文）、花费、虚拟 key |
-| **docling-gateway** | Docling 的唯一入口（占 5001 端口）：OFD 先转成 PDF 再交给 Docling，其它请求原样转发；校验 `X-Api-Key` |
+| **docling-gateway** | Docling 的唯一入口（占 5001 端口）：OFD 先转成 PDF、老版 Office（`.xls` / `.doc` / `.ppt` / `.rtf`）先转成新版，再交给 Docling，其它请求原样转发；校验 `X-Api-Key` |
 | **docling** | 知识库文档提取：Word / Excel / PPT / PDF / ODF（odt、ods、odp）→ Markdown，表格保留。只在 `docling-net` 内部可达 |
 | **retrieval-proxy** | master 上的 nginx：嵌入、重排序的唯一入口（占 5002、5003），经直连链路转给 worker；只放行用得到的路径，其它返回 403。用主机网络（见 9.26） |
 | **embedding** | worker 上的知识库嵌入模型 bge-m3（中英文，1024 维）：把文档片段和问题转成向量（见 2.15） |
@@ -219,7 +219,7 @@ Open WebUI 内置的提取器能把文字取出来，但**表格的行列结构�
 
 Docling 还会把文档标题转成 `#` / `##` 层级、保留超链接，每份文档 2–4 秒（CPU）。代价是一个约 4.8GB（解压后）的镜像和约 1.5GB 的常驻内存。
 
-格式上，除了 Word / Excel / PowerPoint / PDF，Docling 也直接支持 ODF（`odt` / `ods` / `odp`，实测表格同样保留成 Markdown 表格）；不支持 `.odg`（绘图）和 `.odf`（公式）。国内常见的 OFD 版式文件它不认识，由前置网关转成 PDF 后再提取（见 2.13）。
+格式上，除了 Word / Excel / PowerPoint / PDF，Docling 也直接支持 ODF（`odt` / `ods` / `odp`，实测表格同样保留成 Markdown 表格）；不支持 `.odg`（绘图）和 `.odf`（公式）。国内常见的 OFD 版式文件它不认识，由前置网关转成 PDF 后再提取；老版的 `.xls` / `.doc` / `.ppt` / `.rtf` 也由网关先转成新版（见 2.13）。
 
 > 表格**计算**（求和、排名、对比）仍然不适合走知识库——检索每次只交给模型 3 个片段。这类需求让模型在 Open Terminal 里用 Python 读原文件计算。知识库负责的是"在文档里找到相关内容"。
 
@@ -234,7 +234,9 @@ Docling 跑在外联网的 DGX Spark 上。让 Open WebUI 直连它，内网就�
 - **异步流程走得通**：提交 `/v1/convert/file/async` → 轮询 `/v1/status/poll/{id}` → 取 `/v1/result/{id}`，靠 `include_subpath: true` 原样转发子路径。
 - **不记文档内容**：透传请求在 SpendLogs 里只留一条 `call_type=pass_through_endpoint` 的记录，不含文件内容，也没有用户归属。
 
-### 2.13 为什么在 Docling 前面加一层 OFD 转换网关
+### 2.13 为什么在 Docling 前面加一层转换网关
+
+**OFD**
 
 OFD 是国标 GB/T 33190 的版式文档格式，数电发票、电子证照、公文常用。Docling（v1.41.0，主分支也一样）不支持 OFD，直接上传会得到 `500 Internal processing error.`，用户看不出原因。
 
@@ -256,6 +258,18 @@ OFD 是国标 GB/T 33190 的版式文档格式，数电发票、电子证照、�
 | 文章页（拿来主义） | 正文完整 | 2.8 秒 |
 | 文字横向（合成测试页） | 大字号、稀疏排列的"二三四"被 Docling 的版面模型当成图片，只剩 `<!-- image -->`；PDF 里文字是在的 | — |
 | 损坏的文件 | `422`，Open WebUI 显示"OFD 转 PDF 失败：…" | — |
+
+**老版 Office（`.xls` / `.doc` / `.ppt` / `.rtf`，以及模板格式 `.xlt` / `.dot` / `.pot` / `.pps`）**
+
+Docling 的格式列表里有它们，但它要先调 LibreOffice 转成新版格式，而 docling-serve 官方镜像里没装，上传会得到 `An unexpected error occurred while opening the document ...`。装在网关里而不是给 Docling 镜像加一层：cu130 和 CPU 两个官方镜像都能原样使用，升级只改版本号；LibreOffice 卡死也影响不到 Docling。代价是网关镜像从 539MB 变成约 990MB。
+
+- **转成 `.xlsx` / `.docx` / `.pptx`，不转 PDF**：表格结构原样保留，不受分页影响
+- **必须指明导入格式**（`--infilter`）：不指明的话，LibreOffice 会把损坏的 `.xls` / `.doc` 当成纯文本打开，转换"成功"，乱码直接进知识库
+- **看文件头，不只看扩展名**：不少业务系统导出的 `.xls` 其实是 HTML 或 XML。HTML 的只改名成 `.html` 交给 Docling，不转 Excel——转换会把长账号、前导零当成数字改掉；内容其实是 `.xlsx` 的原样转发
+- **安全**：禁用宏、不加载外部链接；每个文件用独立的临时目录和 LibreOffice 配置目录；超时（`OFFICE_CONVERT_TIMEOUT`，默认 120 秒）按进程组杀掉，并发上限 `OFFICE_MAX_PARALLEL`（默认 2）
+- **仍然不支持**：设了打开密码的文件；内容其实是制表符分隔文本的 `.xls`（要另存为 `.xlsx`）；`.docx` / `.xlsx` 里的 EMF / WMF 图片（Docling 自己也要 LibreOffice 才能提取）
+
+实测（合成样例，网关 → Docling，CPU）：四种格式的中文和表格都正确，每份约 2.3 秒；2 万行的 `.xls` 转换 1.3 秒，逐格比对与原数据一致；损坏的文件返回 `422`，Open WebUI 显示"XLS 转 XLSX 失败：…"。
 
 > **许可证**：easyofd 本身是 Apache-2.0，但它依赖的 PyMuPDF 是 **AGPL-3.0**（或付费商业许可）。网关只在公司内部使用时一般没问题；如果要把网关镜像分发出去，或通过网络向公司外部提供这个服务，先找法务确认。
 
@@ -315,11 +329,12 @@ Open WebUI 默认的嵌入模型 `sentence-transformers/all-MiniLM-L6-v2` 只用
 │   ├── docker-compose.cpu.yml  本地测试叠加：docling 换 CPU 镜像、去掉 GPU；retrieval-proxy 改回 bridge（Spark 上不用）
 │   ├── nginx/
 │   │   └── retrieval.conf.template  retrieval-proxy 的配置：转发目标、路径白名单
-│   ├── gateway/                OFD → PDF 转换网关（本地构建）
-│   │   ├── app.py              转发全部请求，拦截 OFD 上传
-│   │   ├── ofd2pdf.py          单个文件的转换（在子进程里跑 easyofd）
+│   ├── gateway/                转换网关：OFD → PDF、老版 Office → 新版（本地构建）
+│   │   ├── app.py              转发全部请求，拦截要转换的上传
+│   │   ├── ofd2pdf.py          单个 OFD 的转换（在子进程里跑 easyofd）
+│   │   ├── office.py           老版 Office 的识别与转换（调 LibreOffice）
 │   │   ├── requirements.txt    依赖，全部钉版本
-│   │   └── Dockerfile          python:3.12.16-slim + 文泉驿正黑
+│   │   └── Dockerfile          python:3.12.16-slim + 文泉驿正黑 + LibreOffice
 │   ├── .env                    真实配置与密钥（已排除）
 │   └── .env.example            配置模板
 │
@@ -404,6 +419,7 @@ cd docling && cp .env.example .env
 | `DOCLING_API_KEY` | `openssl rand -hex 24`。LiteLLM 那边要填同一个值 |
 | `DOCLING_BIND_ADDR` | 模板默认 `0.0.0.0`（LiteLLM 在另一台服务器上），并用防火墙只放行 LiteLLM 服务器；也可以填 Spark 在外联网的网卡 IP |
 | `OFD_CONVERT_TIMEOUT`、`OFD_MAX_PARALLEL` | 可选，默认 120 秒、2 个并发（见 2.13） |
+| `OFFICE_CONVERT_TIMEOUT`、`OFFICE_MAX_PARALLEL` | 可选，老版 Office 转换的超时和并发，默认同上（见 2.13） |
 | `EMBEDDING_PORT`、`RERANKER_PORT` | 默认 5002、5003：retrieval-proxy 对 LiteLLM 开放的端口，和 5001 一样只放行 LiteLLM 服务器 |
 | `RETRIEVAL_WORKER_ADDR` | worker 在两台 Spark 直连链路上的地址（169.254 开头，在 worker 上 `ip -br addr` 查看）。必填 |
 | `RETRIEVAL_WORKER_EMBEDDING_PORT`、`RETRIEVAL_WORKER_RERANKER_PORT` | 可选，默认 5012、5013，与 worker 上 `retrieval/.env` 的端口一致 |
@@ -430,7 +446,7 @@ cd docling && docker compose build docling-gateway && docker pull --platform lin
 ```
 
 ```bash
-docker save docling-gateway:1.0.0 quay.io/docling-project/docling-serve-cu130:v1.41.0 nginx:1.30.9-alpine | gzip > docling-images.tar.gz
+docker save docling-gateway:1.1.0 quay.io/docling-project/docling-serve-cu130:v1.41.0 nginx:1.30.9-alpine | gzip > docling-images.tar.gz
 ```
 
 在 Spark 上：
@@ -813,7 +829,7 @@ docker compose up -d --no-deps --force-recreate open-terminal
 
 ### 6.8 知识库文档提取（Docling）
 
-上传到知识库的文件经 LiteLLM 转给 DGX Spark 上的网关，OFD 先转成 PDF，再由 Docling 提取成 Markdown（原因见 2.11–2.13）：
+上传到知识库的文件经 LiteLLM 转给 DGX Spark 上的网关，OFD 先转成 PDF、老版 Office 先转成新版，再由 Docling 提取成 Markdown（原因见 2.11–2.13）：
 
 | 变量 | 值 | 说明 |
 |---|---|---|
@@ -833,10 +849,10 @@ docker compose up -d --no-deps --force-recreate open-terminal
 docker logs --since 10m docling 2>&1 | grep 'POST /v1/convert/file'
 ```
 
-OFD 的转换记录在网关日志里，成功一份一行 `OFD → PDF`，失败会带上原因：
+网关的转换记录在它的日志里，成功一份一行（如 `OFD → PDF`、`XLS → XLSX`），失败会带上原因：
 
 ```bash
-docker logs --since 10m docling-gateway 2>&1 | grep OFD
+docker logs --since 10m docling-gateway 2>&1 | grep -E '转换完成|失败'
 ```
 
 ### 6.9 Python 包源（Nexus）
@@ -1156,7 +1172,7 @@ ORDER BY "startTime" DESC LIMIT 20;
 | vllm（嵌入、重排序） | `v0.35.0`（带 v；GPU 镜像 `vllm/vllm-openai`，本地 CPU 镜像 `vllm/vllm-openai-cpu`） | `retrieval/docker-compose.yml` 与 `docker-compose.cpu.yml`，两处同版本 | github.com/vllm-project/vllm/releases |
 | bge-m3、bge-reranker-v2-m3 | HuggingFace 提交号（`--revision=`） | `retrieval/docker-compose.yml` 的 `command`。换了要重建知识库索引（见 6.11） | huggingface.co/BAAI/bge-m3、huggingface.co/BAAI/bge-reranker-v2-m3 |
 | nginx（retrieval-proxy） | `1.30.9-alpine`（**不带 v**；跟双数次版本号的 stable 线，`1.31.x` 是 mainline） | `docling/docker-compose.yml` | nginx.org/en/CHANGES-1.30 |
-| docling-gateway | `1.0.0`（自己的版本号，改了网关代码就加一） | `docling/docker-compose.yml` 的 `image:` | —— |
+| docling-gateway | `1.1.0`（自己的版本号，改了网关代码就加一） | `docling/docker-compose.yml` 的 `image:` | —— |
 | 网关依赖 | easyofd `20260427`（按日期发版）、基础镜像 `python:3.12.16-slim` | `docling/gateway/requirements.txt`、`Dockerfile` | pypi.org/project/easyofd、hub.docker.com/_/python |
 | cli-proxy-api（上游） | `v8.1.17` | `cliproxyapi/docker-compose.yml` | github.com/router-for-me/CLIProxyAPI/releases |
 
@@ -1199,7 +1215,7 @@ docker compose pull && docker compose up -d
 docker exec postgres psql -U openwebui -d openwebui -c "ALTER EXTENSION vector UPDATE;"
 ```
 
-5. 重跑[第 7 节](#7-验证)的验证。litellm 升级后尤其要确认 Docling 透传（7.6）仍然可用——它依赖 LiteLLM 的 `pass_through_endpoints` 行为。docling 或 easyofd 升级后，传一张 OFD 发票确认转换和金额提取仍然正常。
+5. 重跑[第 7 节](#7-验证)的验证。litellm 升级后尤其要确认 Docling 透传（7.6）仍然可用——它依赖 LiteLLM 的 `pass_through_endpoints` 行为。docling 或 easyofd 升级后，传一张 OFD 发票确认转换和金额提取仍然正常。重新构建网关镜像会装到当时 Debian 源里的 LibreOffice，也传一份带表格的 `.xls` 和 `.doc` 确认。
 
 **回滚**：改回旧标签只够回滚无状态组件。open-webui、litellm 升级时跑过迁移，回滚需要**镜像和数据库一起还原**（用第 2 步的备份）。
 

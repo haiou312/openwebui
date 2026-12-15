@@ -1,15 +1,17 @@
-"""Docling 前置网关:OFD 先转成 PDF,其余请求原样转发给 Docling。
+"""Docling 前置网关:OFD 先转成 PDF,老版 Office 先转成新版,其余请求原样转发给 Docling。
 
     LiteLLM /docling/* ──→ 本网关(:5001) ──→ Docling(只在 docling-net 内)
-                              └─ 上传的文件是 OFD:先转 PDF、改名 .pdf,再转发
+                              ├─ 上传的文件是 OFD:先转 PDF、改名 .pdf,再转发
+                              └─ 是 .xls/.doc/.ppt/.rtf 等:先转 .xlsx/.docx/.pptx,再转发(office.py)
 
-Docling 不支持 OFD(中国版式文档国标 GB/T 33190),而 Open WebUI 把所有非文本文件都交给 Docling。
+Docling 不支持 OFD(中国版式文档国标 GB/T 33190),读老版 Office 又要靠镜像里没有的 LibreOffice,
+而 Open WebUI 把所有非文本文件都交给 Docling。
 网关占用原来 Docling 的地址和端口,所以 LiteLLM、Open WebUI 都不用改。
 
-- 只改写文件上传(/v1/convert/file、/v1/convert/file/async)里的 OFD 部分;没有 OFD 的请求按原始字节转发,
+- 只改写文件上传(/v1/convert/file、/v1/convert/file/async)里需要转换的文件;没有这类文件的请求按原始字节转发,
   查进度、取结果等其他接口也原样转发。
 - OFD 识别看扩展名,也看压缩包根目录有没有 OFD.xml:浏览器常把 .ofd 报成 application/octet-stream。
-- 转换在子进程里做(ofd2pdf.py),超时直接杀掉;失败时返回 422 和原因,Open WebUI 会把错误显示出来,
+- 转换在子进程里做(ofd2pdf.py、soffice),超时直接杀掉;失败时返回 422 和原因,Open WebUI 会把错误显示出来,
   不会悄悄入库一份空文档。
 - 鉴权:先在网关校验 X-Api-Key(与 Docling 同一个 key),避免未授权请求白白消耗转换算力;
   Docling 收到转发后仍会再校验一次。
@@ -30,6 +32,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 from starlette.datastructures import UploadFile
+
+import office
 
 UPSTREAM = os.environ.get("DOCLING_UPSTREAM", "http://docling:5001").rstrip("/")
 API_KEY = os.environ.get("DOCLING_API_KEY", "")
@@ -106,6 +110,28 @@ async def ofd_to_pdf(data: bytes) -> bytes:
     return out
 
 
+async def convert_if_needed(name: str, data: bytes) -> tuple[str, bytes, str, str] | None:
+    """返回 (新文件名, 新内容, MIME, 转换说明);不需要转换时返回 None。失败抛 ConvertError,消息可直接给用户看。"""
+    if is_ofd(name, data):
+        try:
+            pdf = await ofd_to_pdf(data)
+        except ConvertError as e:
+            raise ConvertError(f"OFD 转 PDF 失败({name}):{e}") from e
+        stem = PurePosixPath(name).stem if name.lower().endswith((".ofd", ".ofdx")) else name
+        return f"{stem}.pdf", pdf, "application/pdf", "OFD → PDF"
+
+    plan = office.plan(name, data)
+    if plan:
+        path = PurePosixPath(name)
+        old, new = path.suffix[1:].upper(), plan.target.upper()
+        try:
+            converted = await office.convert(name, data, plan)
+        except office.OfficeError as e:
+            raise ConvertError(f"{old} 转 {new} 失败({name}):{e}") from e
+        return f"{path.stem}.{plan.target}", converted, office.MIME[plan.target], f"{old} → {new}"
+    return None
+
+
 def upstream_headers(request: Request, keep_content_type: bool) -> dict:
     headers = {k: v for k, v in request.headers.items() if k.lower() in FORWARD_REQUEST_HEADERS}
     if keep_content_type and "content-type" in request.headers:
@@ -150,23 +176,22 @@ async def convert_file(request: Request):
             name = value.filename or "upload"
             data = await value.read()
             mime = value.content_type or "application/octet-stream"
-            if is_ofd(name, data):
-                try:
-                    data = await ofd_to_pdf(data)
-                except ConvertError as e:
-                    log.warning("OFD 转 PDF 失败:%s:%s", name, e)
-                    return JSONResponse(status_code=422, content={"detail": f"OFD 转 PDF 失败({name}):{e}"})
-                stem = PurePosixPath(name).stem if name.lower().endswith((".ofd", ".ofdx")) else name
-                name, mime = f"{stem}.pdf", "application/pdf"
-                converted.append(name)
+            try:
+                result = await convert_if_needed(name, data)
+            except ConvertError as e:
+                log.warning("%s", e)
+                return JSONResponse(status_code=422, content={"detail": str(e)})
+            if result:
+                name, data, mime, label = result
+                converted.append(f"{label}:{name}")
             files.append((key, (name, data, mime)))
     finally:
         await form.close()
 
     if not converted:
-        return await forward(request, body)  # 没有 OFD:原始字节原样转发,不重新编码
+        return await forward(request, body)  # 没有要转换的文件:原始字节原样转发,不重新编码
 
-    log.info("OFD → PDF 完成,转发给 Docling:%s", ", ".join(converted))
+    log.info("转换完成,转发给 Docling:%s", ", ".join(converted))
     try:
         r = await client.post(
             UPSTREAM + request.url.path,
