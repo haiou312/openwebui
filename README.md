@@ -821,7 +821,18 @@ docker compose up -d open-webui
 
 **中文字体**：Open Terminal 0.15 起镜像自带思源中日韩字体。compose 另挂载 `open-terminal/fontconfig-local.conf`，把宋体、仿宋_GB2312、方正小标宋简体、黑体、微软雅黑等常见 Windows 字体名映射到思源**简体**，没有语言标记的汉字也优先用简体（原因见 9.18）。
 
-**浏览器与桌面已关闭**：Open Terminal 0.15 起默认开启 Browser 和 Desktop，AI 可以操作网页和图形桌面。compose 里用 `OPEN_TERMINAL_ENABLE_BROWSER=false` 和 `OPEN_TERMINAL_ENABLE_DESKTOP=false` 关掉了，原因有三：网页内容不经过 content-guard；Docker 镜像默认关闭 Chromium 沙箱；Chrome 和桌面占内存。命令行、文件浏览和文档预览不受影响。需要时删掉这两行，再重建 open-terminal 即可：
+**浏览器已开启，桌面已关闭**：compose 里 `OPEN_TERMINAL_ENABLE_BROWSER=true`，AI 可以在 Browser 标签页里操作网页（点击、输入、填表）；`OPEN_TERMINAL_ENABLE_DESKTOP=false`，图形桌面操作网页用不到，保持关闭。
+
+用法：聊天输入框选择 **Open Terminal**，在侧边面板新建 **Browser** 标签页，打开网站并自己登录，再让 AI 操作。网页是从 open-terminal 容器里打开的，只能访问服务器能访问的网站。
+
+使用浏览器要注意：
+
+- 网页内容不经过 content-guard，页面里可能藏有诱导 AI 的文字
+- Docker 镜像默认关闭 Chromium 沙箱
+- 登录状态会保存在该用户的浏览器配置里，建议用低权限的专用账号；不要把密码发在聊天里
+- Chrome 会额外占用内存
+
+不需要时把 `OPEN_TERMINAL_ENABLE_BROWSER` 改成 `false`。改完开关都要重建 open-terminal：
 
 ```bash
 docker compose up -d --no-deps --force-recreate open-terminal

@@ -69,11 +69,12 @@ services:
       - OPEN_TERMINAL_API_KEY=${OPEN_TERMINAL_API_KEY:?OPEN_TERMINAL_API_KEY 必须在 .env 里设置}
       # 按 X-User-Id 给每个用户建独立 Linux 账户,sudo -u 执行 + home chmod 700
       - OPEN_TERMINAL_MULTI_USER=true
-      # 关闭 0.15 起默认开启的 Browser / Desktop(AI 操作网页和图形桌面)。
-      # 原因:网页内容不经过任何审查;Docker 镜像默认关闭 Chromium 沙箱
-      # (OPEN_TERMINAL_BROWSER_NO_SANDBOX=true);Chrome 和桌面占内存。
-      # 需要时删掉这两行,再重建 open-terminal 即可。
-      - OPEN_TERMINAL_ENABLE_BROWSER=false
+      # Browser:AI 可以在 Browser 标签页里操作网页(点击、输入、填表)。
+      # 注意:网页内容不经过任何审查;Docker 镜像默认关闭 Chromium 沙箱
+      # (OPEN_TERMINAL_BROWSER_NO_SANDBOX=true);Chrome 占内存。
+      # 不需要时改成 false,再重建 open-terminal 即可。
+      - OPEN_TERMINAL_ENABLE_BROWSER=true
+      # Desktop(图形桌面)0.15 起默认开启,操作网页用不到,保持关闭。
       - OPEN_TERMINAL_ENABLE_DESKTOP=false
       # 0.15 起镜像自带思源中日韩字体,不再需要 OPEN_TERMINAL_PACKAGES 启动时安装。
       # 每次启动时给所有用户预装的 pip 包(从 Nexus 装进系统),留空 = 不预装
